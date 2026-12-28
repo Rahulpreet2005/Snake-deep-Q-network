@@ -43,6 +43,14 @@ class StepResult:
     score: int
 
 
+@dataclass
+class GridStepResult:
+    grid: List[List[List[float]]]
+    reward: float
+    done: bool
+    score: int
+
+
 class SnakeEnv:
     def __init__(
         self,
@@ -149,6 +157,15 @@ class SnakeEnv:
             score=self.score,
         )
 
+    def step_grid(self, action: Action) -> GridStepResult:
+        res = self.step(action)
+        return GridStepResult(
+            grid=self.get_grid_state(),
+            reward=res.reward,
+            done=res.done,
+            score=res.score,
+        )
+
     def step_direction(self, direction: Direction) -> StepResult:
         self.set_direction(direction)
         self.steps += 1
@@ -181,12 +198,7 @@ class SnakeEnv:
         )
 
     def get_state(self) -> List[float]:
-        """
-        Stato a 11 valori:
-        [0..2]  pericolo davanti, destra, sinistra
-        [3..6]  direzione serpente (sinistra, destra, su, giu)
-        [7..10] cibo rispetto alla testa (sinistra, destra, su, giu)
-        """
+        """Stato compatto a 11 valori."""
         hx, hy = self.snake[0]
 
         def pt_in_dir(d: Direction) -> Point:
@@ -225,3 +237,27 @@ class SnakeEnv:
             food_u,
             food_d,
         ]
+
+    def get_grid_state(self) -> List[List[List[float]]]:
+        """
+        Griglia intera con 3 canali: [canale][y][x]
+        - canale 0: corpo del serpente
+        - canale 1: testa del serpente
+        - canale 2: cibo
+        """
+        body_ch = [[0.0] * self.width for _ in range(self.height)]
+        head_ch = [[0.0] * self.width for _ in range(self.height)]
+        food_ch = [[0.0] * self.width for _ in range(self.height)]
+
+        for i, (x, y) in enumerate(self.snake):
+            if 0 <= x < self.width and 0 <= y < self.height:
+                if i == 0:
+                    head_ch[y][x] = 1.0
+                else:
+                    body_ch[y][x] = 1.0
+
+        fx, fy = self.food
+        if 0 <= fx < self.width and 0 <= fy < self.height:
+            food_ch[fy][fx] = 1.0
+
+        return [body_ch, head_ch, food_ch]
