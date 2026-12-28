@@ -2,7 +2,7 @@ from pathlib import Path
 import sys
 import pygame
 
-from dqn_agent import DQNAgent, GridDQNAgent
+from dqn_agent import DQNAgent, GridDQNAgent, get_device
 from snake_game import Direction, RewardConfig, SnakeEnv
 
 CELL_SIZE = 24
@@ -44,9 +44,9 @@ def draw_board(
     pygame.draw.rect(screen, (28, 30, 38), (0, 0, WIDTH, HUD_H))
 
     info = font.render(
-        f"{mode_label} | Score: {env.score} | ESC: Menu", True, TEXT_COLOR
+        f"{mode_label} | Score: {env.score} | T:Turbo ESC:Menu", True, TEXT_COLOR
     )
-    screen.blit(info, (12, 14))
+    screen.blit(info, (10, 14))
 
     for x in range(0, WIDTH, CELL_SIZE):
         pygame.draw.line(screen, GRID_COLOR, (x, HUD_H), (x, HEIGHT))
@@ -92,17 +92,19 @@ def draw_menu(
     mouse_pos,
     has_ai1: bool,
     has_ai2: bool,
+    device_name: str,
 ):
     screen.fill(BG_COLOR)
     title = title_font.render("SNAKE DQN", True, TEXT_COLOR)
-    screen.blit(title, title.get_rect(center=(WIDTH // 2, 68)))
+    screen.blit(title, title.get_rect(center=(WIDTH // 2, 62)))
 
     status = (
-        f"AI 1 (11 feat): {'OK' if has_ai1 else 'NO'}  |  "
-        f"AI 2 (Grid): {'OK' if has_ai2 else 'NO'}"
+        f"Device: {device_name} | "
+        f"AI1: {'OK' if has_ai1 else 'NO'} | "
+        f"AI2: {'OK' if has_ai2 else 'NO'}"
     )
     sub = small_font.render(status, True, (160, 170, 190))
-    screen.blit(sub, sub.get_rect(center=(WIDTH // 2, 108)))
+    screen.blit(sub, sub.get_rect(center=(WIDTH // 2, 104)))
 
     labels = [
         "1. Addestra AI 1 (11 feat)",
@@ -166,7 +168,7 @@ def run_ai1_play(
     agent = DQNAgent(state_dim=11, action_dim=3)
     loaded = agent.load(WEIGHTS_AI1)
     agent.policy_net.eval()
-    label = "AI 1 PLAY (11 feat)" if loaded else "AI 1 PLAY (senza pesi)"
+    label = f"AI 1 ({agent.device.type.upper()})" if loaded else "AI 1 (no weights)"
 
     while True:
         for event in pygame.event.get():
@@ -190,11 +192,12 @@ def run_train_ai1(
     screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font
 ) -> None:
     env = make_env()
-    agent = DQNAgent(state_dim=11, action_dim=3)
+    agent = DQNAgent(state_dim=11, action_dim=3, batch_size=256)
     agent.load(WEIGHTS_AI1)
 
     best_score = 0
-    steps_per_frame = 30
+    turbo = True
+    step_counter = 0
 
     while True:
         for event in pygame.event.get():
@@ -202,30 +205,38 @@ def run_train_ai1(
                 agent.save(WEIGHTS_AI1)
                 pygame.quit()
                 sys.exit()
-            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-                agent.save(WEIGHTS_AI1)
-                return
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    agent.save(WEIGHTS_AI1)
+                    return
+                if event.key == pygame.K_t:
+                    turbo = not turbo
 
+        steps_per_frame = 200 if turbo else 20
         for _ in range(steps_per_frame):
+            step_counter += 1
             state = env.get_state()
             action = agent.select_action(state, explore=True)
             res = env.step(action)
             agent.remember(state, action, res.reward, res.state, res.done)
-            agent.train_step()
+
+            if step_counter % 4 == 0:
+                agent.train_step()
 
             if res.done:
                 best_score = max(best_score, res.score)
                 agent.end_episode()
-                if agent.episodes_done % 25 == 0:
+                if agent.episodes_done % 50 == 0:
                     agent.save(WEIGHTS_AI1)
                 env.reset()
 
+        mode = "TURBO" if turbo else "NORM"
         label = (
-            f"TRAIN AI 1 Ep:{agent.episodes_done} "
-            f"Best:{best_score} Eps:{agent.epsilon:.2f}"
+            f"AI1[{agent.device.type.upper()}/{mode}] "
+            f"Ep:{agent.episodes_done} Best:{best_score} Eps:{agent.epsilon:.2f}"
         )
         draw_board(screen, font, env, label)
-        clock.tick(30)
+        clock.tick(60 if turbo else 30)
 
 
 def run_ai2_play(
@@ -235,7 +246,7 @@ def run_ai2_play(
     agent = GridDQNAgent(in_channels=3, grid_w=GRID_W, grid_h=GRID_H, action_dim=3)
     loaded = agent.load(WEIGHTS_AI2)
     agent.policy_net.eval()
-    label = "AI 2 PLAY (Griglia)" if loaded else "AI 2 PLAY (senza pesi)"
+    label = f"AI 2 ({agent.device.type.upper()})" if loaded else "AI 2 (no weights)"
 
     while True:
         for event in pygame.event.get():
@@ -259,11 +270,14 @@ def run_train_ai2(
     screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font
 ) -> None:
     env = make_env()
-    agent = GridDQNAgent(in_channels=3, grid_w=GRID_W, grid_h=GRID_H, action_dim=3)
+    agent = GridDQNAgent(
+        in_channels=3, grid_w=GRID_W, grid_h=GRID_H, action_dim=3, batch_size=256
+    )
     agent.load(WEIGHTS_AI2)
 
     best_score = 0
-    steps_per_frame = 12
+    turbo = True
+    step_counter = 0
 
     while True:
         for event in pygame.event.get():
@@ -271,30 +285,38 @@ def run_train_ai2(
                 agent.save(WEIGHTS_AI2)
                 pygame.quit()
                 sys.exit()
-            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-                agent.save(WEIGHTS_AI2)
-                return
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    agent.save(WEIGHTS_AI2)
+                    return
+                if event.key == pygame.K_t:
+                    turbo = not turbo
 
+        steps_per_frame = 80 if turbo else 8
         for _ in range(steps_per_frame):
+            step_counter += 1
             grid = env.get_grid_state()
             action = agent.select_action(grid, explore=True)
             res = env.step_grid(action)
             agent.remember(grid, action, res.reward, res.grid, res.done)
-            agent.train_step()
+
+            if step_counter % 4 == 0:
+                agent.train_step()
 
             if res.done:
                 best_score = max(best_score, res.score)
                 agent.end_episode()
-                if agent.episodes_done % 25 == 0:
+                if agent.episodes_done % 50 == 0:
                     agent.save(WEIGHTS_AI2)
                 env.reset()
 
+        mode = "TURBO" if turbo else "NORM"
         label = (
-            f"TRAIN AI 2 Ep:{agent.episodes_done} "
-            f"Best:{best_score} Eps:{agent.epsilon:.2f}"
+            f"AI2[{agent.device.type.upper()}/{mode}] "
+            f"Ep:{agent.episodes_done} Best:{best_score} Eps:{agent.epsilon:.2f}"
         )
         draw_board(screen, font, env, label)
-        clock.tick(30)
+        clock.tick(60 if turbo else 30)
 
 
 def main() -> None:
@@ -303,10 +325,12 @@ def main() -> None:
     pygame.display.set_caption("Snake DQN")
     clock = pygame.time.Clock()
 
+    device_name = get_device().type.upper()
+
     title_font = pygame.font.SysFont("arial", 40, bold=True)
     btn_font = pygame.font.SysFont("arial", 21)
-    small_font = pygame.font.SysFont("arial", 18)
-    hud_font = pygame.font.SysFont("arial", 17)
+    small_font = pygame.font.SysFont("arial", 17)
+    hud_font = pygame.font.SysFont("arial", 16)
 
     handlers = [
         run_train_ai1,
@@ -328,7 +352,14 @@ def main() -> None:
         has_ai1 = Path(WEIGHTS_AI1).exists()
         has_ai2 = Path(WEIGHTS_AI2).exists()
         options = draw_menu(
-            screen, title_font, btn_font, small_font, mouse_pos, has_ai1, has_ai2
+            screen,
+            title_font,
+            btn_font,
+            small_font,
+            mouse_pos,
+            has_ai1,
+            has_ai2,
+            device_name,
         )
 
         for event in pygame.event.get():
