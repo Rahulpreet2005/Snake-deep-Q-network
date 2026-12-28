@@ -1,6 +1,8 @@
 import sys
 import pygame
-from snake_game import Action, Direction, SnakeEnv
+
+from dqn_agent import DQNAgent
+from snake_game import Direction, RewardConfig, SnakeEnv
 
 CELL_SIZE = 24
 GRID_W = 20
@@ -8,6 +10,7 @@ GRID_H = 20
 HUD_H = 48
 WIDTH = GRID_W * CELL_SIZE
 HEIGHT = GRID_H * CELL_SIZE + HUD_H
+WEIGHTS_PATH = "snake_dqn.pt"
 
 BG_COLOR = (18, 18, 22)
 GRID_COLOR = (30, 30, 36)
@@ -19,12 +22,28 @@ BTN_COLOR = (45, 50, 62)
 BTN_HOVER = (70, 82, 105)
 
 
-def draw_board(screen: pygame.Surface, font: pygame.font.Font, env: SnakeEnv, mode_label: str) -> None:
+def make_env() -> SnakeEnv:
+    return SnakeEnv(
+        width=GRID_W,
+        height=GRID_H,
+        rewards=RewardConfig(
+            game_over=-10.0,
+            step=-0.05,
+            food=10.0,
+        ),
+    )
+
+
+def draw_board(
+    screen: pygame.Surface, font: pygame.font.Font, env: SnakeEnv, mode_label: str
+) -> None:
     screen.fill(BG_COLOR)
     pygame.draw.rect(screen, (28, 30, 38), (0, 0, WIDTH, HUD_H))
 
-    info = font.render(f"{mode_label}   |   Score: {env.score}   |   ESC: Menu", True, TEXT_COLOR)
-    screen.blit(info, (14, 14))
+    info = font.render(
+        f"{mode_label} | Score: {env.score} | ESC: Menu", True, TEXT_COLOR
+    )
+    screen.blit(info, (12, 14))
 
     for x in range(0, WIDTH, CELL_SIZE):
         pygame.draw.line(screen, GRID_COLOR, (x, HUD_H), (x, HEIGHT))
@@ -36,7 +55,12 @@ def draw_board(screen: pygame.Surface, font: pygame.font.Font, env: SnakeEnv, mo
         pygame.draw.rect(
             screen,
             FOOD_COLOR,
-            (fx * CELL_SIZE + 2, fy * CELL_SIZE + HUD_H + 2, CELL_SIZE - 4, CELL_SIZE - 4),
+            (
+                fx * CELL_SIZE + 2,
+                fy * CELL_SIZE + HUD_H + 2,
+                CELL_SIZE - 4,
+                CELL_SIZE - 4,
+            ),
             border_radius=4,
         )
 
@@ -45,22 +69,37 @@ def draw_board(screen: pygame.Surface, font: pygame.font.Font, env: SnakeEnv, mo
         pygame.draw.rect(
             screen,
             color,
-            (sx * CELL_SIZE + 1, sy * CELL_SIZE + HUD_H + 1, CELL_SIZE - 2, CELL_SIZE - 2),
+            (
+                sx * CELL_SIZE + 1,
+                sy * CELL_SIZE + HUD_H + 1,
+                CELL_SIZE - 2,
+                CELL_SIZE - 2,
+            ),
             border_radius=4,
         )
 
     pygame.display.flip()
 
 
-def draw_menu(screen: pygame.Surface, title_font: pygame.font.Font, btn_font: pygame.font.Font, mouse_pos):
+def draw_menu(
+    screen: pygame.Surface,
+    title_font: pygame.font.Font,
+    btn_font: pygame.font.Font,
+    mouse_pos,
+    has_weights: bool,
+):
     screen.fill(BG_COLOR)
-    title = title_font.render("SNAKE AI", True, TEXT_COLOR)
-    screen.blit(title, title.get_rect(center=(WIDTH // 2, 110)))
+    title = title_font.render("SNAKE DQN", True, TEXT_COLOR)
+    screen.blit(title, title.get_rect(center=(WIDTH // 2, 105)))
+
+    status = "Pesi trovati: snake_dqn.pt" if has_weights else "Nessun peso salvato"
+    sub = btn_font.render(status, True, (160, 170, 190))
+    screen.blit(sub, sub.get_rect(center=(WIDTH // 2, 152)))
 
     options = [
-        ("1. Addestramento AI", pygame.Rect(WIDTH // 2 - 170, 200, 340, 56)),
-        ("2. AI Play", pygame.Rect(WIDTH // 2 - 170, 276, 340, 56)),
-        ("3. Gioca manualmente", pygame.Rect(WIDTH // 2 - 170, 352, 340, 56)),
+        ("1. Addestramento AI", pygame.Rect(WIDTH // 2 - 170, 205, 340, 56)),
+        ("2. AI Play", pygame.Rect(WIDTH // 2 - 170, 281, 340, 56)),
+        ("3. Gioca manualmente", pygame.Rect(WIDTH // 2 - 170, 357, 340, 56)),
     ]
 
     for label, rect in options:
@@ -74,8 +113,10 @@ def draw_menu(screen: pygame.Surface, title_font: pygame.font.Font, btn_font: py
     return options
 
 
-def run_manual(screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font) -> None:
-    env = SnakeEnv(GRID_W, GRID_H)
+def run_manual(
+    screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font
+) -> None:
+    env = make_env()
     pending_dir = env.direction
 
     while True:
@@ -104,19 +145,15 @@ def run_manual(screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.fo
         clock.tick(12)
 
 
-def placeholder_ai_action(env: SnakeEnv) -> Action:
-    """Placeholder temporaneo finché non colleghi il modello reale."""
-    state = env.get_state()
-    danger_straight, danger_right, danger_left = state[0], state[1], state[2]
-    if not danger_straight:
-        return Action.STRAIGHT
-    if not danger_right:
-        return Action.TURN_RIGHT
-    return Action.TURN_LEFT
+def run_ai_play(
+    screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font
+) -> None:
+    env = make_env()
+    agent = DQNAgent(state_dim=11, action_dim=3)
+    loaded = agent.load(WEIGHTS_PATH)
+    agent.policy_net.eval()
+    label = "AI PLAY (DQN)" if loaded else "AI PLAY (senza pesi)"
 
-
-def run_ai_play(screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font) -> None:
-    env = SnakeEnv(GRID_W, GRID_H)
     while True:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -125,54 +162,72 @@ def run_ai_play(screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.f
             if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                 return
 
-        action = placeholder_ai_action(env)
+        state = env.get_state()
+        action = agent.select_action(state, explore=False)
         res = env.step(action)
-        draw_board(screen, font, env, "AI PLAY (placeholder)")
+        draw_board(screen, font, env, label)
         if res.done:
+            pygame.time.wait(300)
             env.reset()
         clock.tick(18)
 
 
-def run_train_ai(screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font) -> None:
-    """Loop headless veloce con aggiornamento GUI leggero per monitorare il progresso."""
-    env = SnakeEnv(GRID_W, GRID_H)
-    episode = 1
+def run_train_ai(
+    screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font
+) -> None:
+    env = make_env()
+    agent = DQNAgent(state_dim=11, action_dim=3)
+    agent.load(WEIGHTS_PATH)
+
     best_score = 0
+    steps_per_frame = 30
 
     while True:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
+                agent.save(WEIGHTS_PATH)
                 pygame.quit()
                 sys.exit()
             if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                agent.save(WEIGHTS_PATH)
                 return
 
-        # Esegue più step headless per frame
-        for _ in range(25):
-            action = placeholder_ai_action(env)
+        for _ in range(steps_per_frame):
+            state = env.get_state()
+            action = agent.select_action(state, explore=True)
             res = env.step(action)
+            agent.remember(state, action, res.reward, res.state, res.done)
+            agent.train_step()
+
             if res.done:
                 best_score = max(best_score, res.score)
-                episode += 1
+                agent.end_episode()
+                if agent.episodes_done % 25 == 0:
+                    agent.save(WEIGHTS_PATH)
                 env.reset()
 
-        draw_board(screen, font, env, f"TRAINING Ep.{episode} Best:{best_score}")
+        label = (
+            f"TRAIN Ep:{agent.episodes_done} "
+            f"Best:{best_score} Eps:{agent.epsilon:.2f}"
+        )
+        draw_board(screen, font, env, label)
         clock.tick(30)
 
 
 def main() -> None:
     pygame.init()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
-    pygame.display.set_caption("Snake Headless + Menu")
+    pygame.display.set_caption("Snake DQN")
     clock = pygame.time.Clock()
 
     title_font = pygame.font.SysFont("arial", 42, bold=True)
     btn_font = pygame.font.SysFont("arial", 24)
-    hud_font = pygame.font.SysFont("arial", 20)
+    hud_font = pygame.font.SysFont("arial", 18)
 
     while True:
         mouse_pos = pygame.mouse.get_pos()
-        options = draw_menu(screen, title_font, btn_font, mouse_pos)
+        has_weights = pygame.io if False else __import__("pathlib").Path(WEIGHTS_PATH).exists()
+        options = draw_menu(screen, title_font, btn_font, mouse_pos, has_weights)
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT:

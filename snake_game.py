@@ -29,18 +29,32 @@ _DIR_VECTORS = {
 
 
 @dataclass
+class RewardConfig:
+    game_over: float = -10.0
+    step: float = -0.05
+    food: float = 10.0
+
+
+@dataclass
 class StepResult:
-    state: List[int]
+    state: List[float]
     reward: float
     done: bool
     score: int
 
 
 class SnakeEnv:
-    def __init__(self, width: int = 20, height: int = 20, seed: Optional[int] = None):
+    def __init__(
+        self,
+        width: int = 20,
+        height: int = 20,
+        seed: Optional[int] = None,
+        rewards: Optional[RewardConfig] = None,
+    ):
         self.width = width
         self.height = height
         self.rng = random.Random(seed)
+        self.rewards = rewards or RewardConfig()
         self.snake: Deque[Point] = deque()
         self.direction: Direction = Direction.RIGHT
         self.food: Point = (0, 0)
@@ -48,7 +62,16 @@ class SnakeEnv:
         self.steps: int = 0
         self.reset()
 
-    def reset(self) -> List[int]:
+    def reward_game_over(self) -> float:
+        return self.rewards.game_over
+
+    def reward_step(self) -> float:
+        return self.rewards.step
+
+    def reward_food(self) -> float:
+        return self.rewards.food
+
+    def reset(self) -> List[float]:
         cx, cy = self.width // 2, self.height // 2
         self.snake = deque([(cx, cy), (cx - 1, cy), (cx - 2, cy)])
         self.direction = Direction.RIGHT
@@ -75,7 +98,6 @@ class SnakeEnv:
         return self.direction
 
     def set_direction(self, new_dir: Direction) -> None:
-        """Per controllo manuale: impedisce l'inversione a 180° sul posto."""
         opposite = Direction((self.direction + 2) % 4)
         if new_dir != opposite:
             self.direction = new_dir
@@ -84,7 +106,6 @@ class SnakeEnv:
         x, y = pt
         if x < 0 or x >= self.width or y < 0 or y >= self.height:
             return True
-        # Consente di muoversi verso l'ultima coda se non si sta mangiando
         body = list(self.snake)[:-1]
         return pt in body
 
@@ -96,26 +117,39 @@ class SnakeEnv:
         new_head = (hx + dx, hy + dy)
 
         if self.is_collision(new_head):
-            return StepResult(self.get_state(), reward=-10.0, done=True, score=self.score)
+            return StepResult(
+                state=self.get_state(),
+                reward=self.reward_game_over(),
+                done=True,
+                score=self.score,
+            )
 
         self.snake.appendleft(new_head)
 
         if new_head == self.food:
             self.score += 1
-            reward = 10.0
+            reward = self.reward_food()
             self._place_food()
         else:
             self.snake.pop()
-            reward = -0.01
+            reward = self.reward_step()
 
-        # Limite anti-loop infinito utile per l'addestramento AI
         if self.steps > 100 * len(self.snake):
-            return StepResult(self.get_state(), reward=-5.0, done=True, score=self.score)
+            return StepResult(
+                state=self.get_state(),
+                reward=self.reward_game_over(),
+                done=True,
+                score=self.score,
+            )
 
-        return StepResult(self.get_state(), reward=reward, done=False, score=self.score)
+        return StepResult(
+            state=self.get_state(),
+            reward=reward,
+            done=False,
+            score=self.score,
+        )
 
     def step_direction(self, direction: Direction) -> StepResult:
-        """Variante comoda per il gioco manuale con frecce/WASD."""
         self.set_direction(direction)
         self.steps += 1
         dx, dy = _DIR_VECTORS[self.direction]
@@ -123,26 +157,37 @@ class SnakeEnv:
         new_head = (hx + dx, hy + dy)
 
         if self.is_collision(new_head):
-            return StepResult(self.get_state(), reward=-10.0, done=True, score=self.score)
+            return StepResult(
+                state=self.get_state(),
+                reward=self.reward_game_over(),
+                done=True,
+                score=self.score,
+            )
 
         self.snake.appendleft(new_head)
         if new_head == self.food:
             self.score += 1
-            reward = 10.0
+            reward = self.reward_food()
             self._place_food()
         else:
             self.snake.pop()
-            reward = 0.0
+            reward = self.reward_step()
 
-        return StepResult(self.get_state(), reward=reward, done=False, score=self.score)
+        return StepResult(
+            state=self.get_state(),
+            reward=reward,
+            done=False,
+            score=self.score,
+        )
 
-    def get_state(self) -> List[int]:
-        """Stato compatto (11 feature) pronto per RL/DQN."""
+    def get_state(self) -> List[float]:
+        """
+        Stato a 11 valori:
+        [0..2]  pericolo davanti, destra, sinistra
+        [3..6]  direzione serpente (sinistra, destra, su, giu)
+        [7..10] cibo rispetto alla testa (sinistra, destra, su, giu)
+        """
         hx, hy = self.snake[0]
-        dir_l = self.direction == Direction.LEFT
-        dir_r = self.direction == Direction.RIGHT
-        dir_u = self.direction == Direction.UP
-        dir_d = self.direction == Direction.DOWN
 
         def pt_in_dir(d: Direction) -> Point:
             dx, dy = _DIR_VECTORS[d]
@@ -152,21 +197,31 @@ class SnakeEnv:
         d_left = Direction((self.direction - 1) % 4)
         d_right = Direction((self.direction + 1) % 4)
 
-        danger_straight = int(self.is_collision(pt_in_dir(d_straight)))
-        danger_right = int(self.is_collision(pt_in_dir(d_right)))
-        danger_left = int(self.is_collision(pt_in_dir(d_left)))
+        danger_straight = float(self.is_collision(pt_in_dir(d_straight)))
+        danger_right = float(self.is_collision(pt_in_dir(d_right)))
+        danger_left = float(self.is_collision(pt_in_dir(d_left)))
+
+        dir_l = float(self.direction == Direction.LEFT)
+        dir_r = float(self.direction == Direction.RIGHT)
+        dir_u = float(self.direction == Direction.UP)
+        dir_d = float(self.direction == Direction.DOWN)
 
         fx, fy = self.food
+        food_l = float(fx < hx)
+        food_r = float(fx > hx)
+        food_u = float(fy < hy)
+        food_d = float(fy > hy)
+
         return [
             danger_straight,
             danger_right,
             danger_left,
-            int(dir_l),
-            int(dir_r),
-            int(dir_u),
-            int(dir_d),
-            int(fx < hx),
-            int(fx > hx),
-            int(fy < hy),
-            int(fy > hy),
+            dir_l,
+            dir_r,
+            dir_u,
+            dir_d,
+            food_l,
+            food_r,
+            food_u,
+            food_d,
         ]
