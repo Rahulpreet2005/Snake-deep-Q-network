@@ -1,0 +1,202 @@
+import sys
+import pygame
+from snake_game import Action, Direction, SnakeEnv
+
+CELL_SIZE = 24
+GRID_W = 20
+GRID_H = 20
+HUD_H = 48
+WIDTH = GRID_W * CELL_SIZE
+HEIGHT = GRID_H * CELL_SIZE + HUD_H
+
+BG_COLOR = (18, 18, 22)
+GRID_COLOR = (30, 30, 36)
+SNAKE_HEAD = (70, 220, 120)
+SNAKE_BODY = (40, 165, 90)
+FOOD_COLOR = (235, 75, 75)
+TEXT_COLOR = (240, 240, 245)
+BTN_COLOR = (45, 50, 62)
+BTN_HOVER = (70, 82, 105)
+
+
+def draw_board(screen: pygame.Surface, font: pygame.font.Font, env: SnakeEnv, mode_label: str) -> None:
+    screen.fill(BG_COLOR)
+    pygame.draw.rect(screen, (28, 30, 38), (0, 0, WIDTH, HUD_H))
+
+    info = font.render(f"{mode_label}   |   Score: {env.score}   |   ESC: Menu", True, TEXT_COLOR)
+    screen.blit(info, (14, 14))
+
+    for x in range(0, WIDTH, CELL_SIZE):
+        pygame.draw.line(screen, GRID_COLOR, (x, HUD_H), (x, HEIGHT))
+    for y in range(HUD_H, HEIGHT, CELL_SIZE):
+        pygame.draw.line(screen, GRID_COLOR, (0, y), (WIDTH, y))
+
+    if env.food != (-1, -1):
+        fx, fy = env.food
+        pygame.draw.rect(
+            screen,
+            FOOD_COLOR,
+            (fx * CELL_SIZE + 2, fy * CELL_SIZE + HUD_H + 2, CELL_SIZE - 4, CELL_SIZE - 4),
+            border_radius=4,
+        )
+
+    for i, (sx, sy) in enumerate(env.snake):
+        color = SNAKE_HEAD if i == 0 else SNAKE_BODY
+        pygame.draw.rect(
+            screen,
+            color,
+            (sx * CELL_SIZE + 1, sy * CELL_SIZE + HUD_H + 1, CELL_SIZE - 2, CELL_SIZE - 2),
+            border_radius=4,
+        )
+
+    pygame.display.flip()
+
+
+def draw_menu(screen: pygame.Surface, title_font: pygame.font.Font, btn_font: pygame.font.Font, mouse_pos):
+    screen.fill(BG_COLOR)
+    title = title_font.render("SNAKE AI", True, TEXT_COLOR)
+    screen.blit(title, title.get_rect(center=(WIDTH // 2, 110)))
+
+    options = [
+        ("1. Addestramento AI", pygame.Rect(WIDTH // 2 - 170, 200, 340, 56)),
+        ("2. AI Play", pygame.Rect(WIDTH // 2 - 170, 276, 340, 56)),
+        ("3. Gioca manualmente", pygame.Rect(WIDTH // 2 - 170, 352, 340, 56)),
+    ]
+
+    for label, rect in options:
+        color = BTN_HOVER if rect.collidepoint(mouse_pos) else BTN_COLOR
+        pygame.draw.rect(screen, color, rect, border_radius=8)
+        pygame.draw.rect(screen, (110, 120, 140), rect, width=1, border_radius=8)
+        txt = btn_font.render(label, True, TEXT_COLOR)
+        screen.blit(txt, txt.get_rect(center=rect.center))
+
+    pygame.display.flip()
+    return options
+
+
+def run_manual(screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font) -> None:
+    env = SnakeEnv(GRID_W, GRID_H)
+    pending_dir = env.direction
+
+    while True:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    return
+                if event.key in (pygame.K_UP, pygame.K_w):
+                    pending_dir = Direction.UP
+                elif event.key in (pygame.K_DOWN, pygame.K_s):
+                    pending_dir = Direction.DOWN
+                elif event.key in (pygame.K_LEFT, pygame.K_a):
+                    pending_dir = Direction.LEFT
+                elif event.key in (pygame.K_RIGHT, pygame.K_d):
+                    pending_dir = Direction.RIGHT
+
+        res = env.step_direction(pending_dir)
+        draw_board(screen, font, env, "MANUALE")
+        if res.done:
+            pygame.time.wait(600)
+            env.reset()
+            pending_dir = env.direction
+        clock.tick(12)
+
+
+def placeholder_ai_action(env: SnakeEnv) -> Action:
+    """Placeholder temporaneo finché non colleghi il modello reale."""
+    state = env.get_state()
+    danger_straight, danger_right, danger_left = state[0], state[1], state[2]
+    if not danger_straight:
+        return Action.STRAIGHT
+    if not danger_right:
+        return Action.TURN_RIGHT
+    return Action.TURN_LEFT
+
+
+def run_ai_play(screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font) -> None:
+    env = SnakeEnv(GRID_W, GRID_H)
+    while True:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                return
+
+        action = placeholder_ai_action(env)
+        res = env.step(action)
+        draw_board(screen, font, env, "AI PLAY (placeholder)")
+        if res.done:
+            env.reset()
+        clock.tick(18)
+
+
+def run_train_ai(screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font) -> None:
+    """Loop headless veloce con aggiornamento GUI leggero per monitorare il progresso."""
+    env = SnakeEnv(GRID_W, GRID_H)
+    episode = 1
+    best_score = 0
+
+    while True:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                return
+
+        # Esegue più step headless per frame
+        for _ in range(25):
+            action = placeholder_ai_action(env)
+            res = env.step(action)
+            if res.done:
+                best_score = max(best_score, res.score)
+                episode += 1
+                env.reset()
+
+        draw_board(screen, font, env, f"TRAINING Ep.{episode} Best:{best_score}")
+        clock.tick(30)
+
+
+def main() -> None:
+    pygame.init()
+    screen = pygame.display.set_mode((WIDTH, HEIGHT))
+    pygame.display.set_caption("Snake Headless + Menu")
+    clock = pygame.time.Clock()
+
+    title_font = pygame.font.SysFont("arial", 42, bold=True)
+    btn_font = pygame.font.SysFont("arial", 24)
+    hud_font = pygame.font.SysFont("arial", 20)
+
+    while True:
+        mouse_pos = pygame.mouse.get_pos()
+        options = draw_menu(screen, title_font, btn_font, mouse_pos)
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_1:
+                    run_train_ai(screen, clock, hud_font)
+                elif event.key == pygame.K_2:
+                    run_ai_play(screen, clock, hud_font)
+                elif event.key == pygame.K_3:
+                    run_manual(screen, clock, hud_font)
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                for idx, (_, rect) in enumerate(options):
+                    if rect.collidepoint(event.pos):
+                        if idx == 0:
+                            run_train_ai(screen, clock, hud_font)
+                        elif idx == 1:
+                            run_ai_play(screen, clock, hud_font)
+                        elif idx == 2:
+                            run_manual(screen, clock, hud_font)
+
+        clock.tick(30)
+
+
+if __name__ == "__main__":
+    main()
