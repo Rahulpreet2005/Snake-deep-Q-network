@@ -25,7 +25,8 @@ BTN_COLOR = (45, 50, 62)
 BTN_HOVER = (70, 82, 105)
 
 
-def make_env() -> SnakeEnv:
+def make_env_ai1() -> SnakeEnv:
+    """Ricompense originali invariate per AI 1."""
     return SnakeEnv(
         width=GRID_W,
         height=GRID_H,
@@ -33,6 +34,21 @@ def make_env() -> SnakeEnv:
             game_over=-10.0,
             step=-0.05,
             food=10.0,
+            distance_shaping=0.0,
+        ),
+    )
+
+
+def make_env_ai2() -> SnakeEnv:
+    """Reward shaping leggero sulla distanza dal cibo per AI 2."""
+    return SnakeEnv(
+        width=GRID_W,
+        height=GRID_H,
+        rewards=RewardConfig(
+            game_over=-10.0,
+            step=-0.02,
+            food=15.0,
+            distance_shaping=0.25,
         ),
     )
 
@@ -132,7 +148,7 @@ def draw_menu(
 def run_manual(
     screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font
 ) -> None:
-    env = make_env()
+    env = make_env_ai1()
     pending_dir = env.direction
 
     while True:
@@ -164,7 +180,7 @@ def run_manual(
 def run_ai1_play(
     screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font
 ) -> None:
-    env = make_env()
+    env = make_env_ai1()
     agent = DQNAgent(state_dim=11, action_dim=3)
     loaded = agent.load(WEIGHTS_AI1)
     agent.policy_net.eval()
@@ -191,7 +207,7 @@ def run_ai1_play(
 def run_train_ai1(
     screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font
 ) -> None:
-    env = make_env()
+    env = make_env_ai1()
     agent = DQNAgent(state_dim=11, action_dim=3, batch_size=256)
     agent.load(WEIGHTS_AI1)
 
@@ -242,8 +258,8 @@ def run_train_ai1(
 def run_ai2_play(
     screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font
 ) -> None:
-    env = make_env()
-    agent = GridDQNAgent(in_channels=3, grid_w=GRID_W, grid_h=GRID_H, action_dim=3)
+    env = make_env_ai2()
+    agent = GridDQNAgent(in_channels=4, grid_w=GRID_W, grid_h=GRID_H, action_dim=3)
     loaded = agent.load(WEIGHTS_AI2)
     agent.policy_net.eval()
     label = f"AI 2 ({agent.device.type.upper()})" if loaded else "AI 2 (no weights)"
@@ -269,9 +285,9 @@ def run_ai2_play(
 def run_train_ai2(
     screen: pygame.Surface, clock: pygame.time.Clock, font: pygame.font.Font
 ) -> None:
-    env = make_env()
+    env = make_env_ai2()
     agent = GridDQNAgent(
-        in_channels=3, grid_w=GRID_W, grid_h=GRID_H, action_dim=3, batch_size=256
+        in_channels=4, grid_w=GRID_W, grid_h=GRID_H, action_dim=3, batch_size=128
     )
     agent.load(WEIGHTS_AI2)
 
@@ -300,7 +316,7 @@ def run_train_ai2(
             res = env.step_grid(action)
             agent.remember(grid, action, res.reward, res.grid, res.done)
 
-            if step_counter % 4 == 0:
+            if step_counter % 2 == 0:
                 agent.train_step()
 
             if res.done:

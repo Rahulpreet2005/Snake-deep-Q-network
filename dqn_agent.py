@@ -48,7 +48,7 @@ class QNetwork(nn.Module):
 class GridQNetwork(nn.Module):
     def __init__(
         self,
-        in_channels: int = 3,
+        in_channels: int = 4,
         grid_w: int = 20,
         grid_h: int = 20,
         output_dim: int = 3,
@@ -59,9 +59,9 @@ class GridQNetwork(nn.Module):
             nn.ReLU(),
             nn.Conv2d(32, 64, kernel_size=3, padding=1),
             nn.ReLU(),
-            nn.AdaptiveAvgPool2d((5, 5)),
+            nn.AdaptiveAvgPool2d((6, 6)),
         )
-        flat_dim = 64 * 5 * 5
+        flat_dim = 64 * 6 * 6
         self.head = nn.Sequential(
             nn.Linear(flat_dim, 256),
             nn.ReLU(),
@@ -74,6 +74,8 @@ class GridQNetwork(nn.Module):
 
 
 class DQNAgent:
+    """Agente AI 1 (11 feature) - invariato per compatibilità con snake_dqn.pt."""
+
     def __init__(
         self,
         state_dim: int = 11,
@@ -147,8 +149,16 @@ class DQNAgent:
         states, actions, rewards, next_states, dones = zip(*batch)
 
         non_blocking = self.device.type == "cuda"
-        states_t = torch.as_tensor(states, dtype=torch.float32).pin_memory() if non_blocking else torch.as_tensor(states, dtype=torch.float32)
-        next_states_t = torch.as_tensor(next_states, dtype=torch.float32).pin_memory() if non_blocking else torch.as_tensor(next_states, dtype=torch.float32)
+        states_t = (
+            torch.as_tensor(states, dtype=torch.float32).pin_memory()
+            if non_blocking
+            else torch.as_tensor(states, dtype=torch.float32)
+        )
+        next_states_t = (
+            torch.as_tensor(next_states, dtype=torch.float32).pin_memory()
+            if non_blocking
+            else torch.as_tensor(next_states, dtype=torch.float32)
+        )
 
         states_t = states_t.to(self.device, non_blocking=non_blocking)
         next_states_t = next_states_t.to(self.device, non_blocking=non_blocking)
@@ -214,22 +224,22 @@ class DQNAgent:
 
 
 class GridDQNAgent:
-    """Replay buffer numpy/tensori pre-allocato per ridurre l'overhead CPU->GPU."""
+    """Agente AI 2 (Double DQN su griglia a 4 canali + Huber loss)."""
 
     def __init__(
         self,
-        in_channels: int = 3,
+        in_channels: int = 4,
         grid_w: int = 20,
         grid_h: int = 20,
         action_dim: int = 3,
-        lr: float = 5e-4,
-        gamma: float = 0.9,
-        batch_size: int = 256,
-        memory_size: int = 50_000,
-        target_sync_episodes: int = 25,
+        lr: float = 3e-4,
+        gamma: float = 0.95,
+        batch_size: int = 128,
+        memory_size: int = 100_000,
+        target_sync_episodes: int = 15,
         epsilon_start: float = 1.0,
         epsilon_min: float = 0.02,
-        epsilon_decay_episodes: int = 1200,
+        epsilon_decay_episodes: int = 450,
         device: str | None = None,
         use_amp: bool = True,
     ):
@@ -263,7 +273,7 @@ class GridDQNAgent:
         self.target_net.eval()
 
         self.optimizer = optim.Adam(self.policy_net.parameters(), lr=lr)
-        self.criterion = nn.MSELoss()
+        self.criterion = nn.SmoothL1Loss()
 
         shape = (memory_size, in_channels, grid_h, grid_w)
         self.states_buf = np.zeros(shape, dtype=np.float32)
@@ -317,22 +327,30 @@ class GridDQNAgent:
         next_states_t = torch.from_numpy(self.next_states_buf[idxs]).to(
             self.device, non_blocking=non_blocking
         )
-        actions_t = torch.from_numpy(self.actions_buf[idxs]).to(
-            self.device, non_blocking=non_blocking
-        ).unsqueeze(1)
-        rewards_t = torch.from_numpy(self.rewards_buf[idxs]).to(
-            self.device, non_blocking=non_blocking
-        ).unsqueeze(1)
-        dones_t = torch.from_numpy(self.dones_buf[idxs]).to(
-            self.device, non_blocking=non_blocking
-        ).unsqueeze(1)
+        actions_t = (
+            torch.from_numpy(self.actions_buf[idxs])
+            .to(self.device, non_blocking=non_blocking)
+            .unsqueeze(1)
+        )
+        rewards_t = (
+            torch.from_numpy(self.rewards_buf[idxs])
+            .to(self.device, non_blocking=non_blocking)
+            .unsqueeze(1)
+        )
+        dones_t = (
+            torch.from_numpy(self.dones_buf[idxs])
+            .to(self.device, non_blocking=non_blocking)
+            .unsqueeze(1)
+        )
 
         self.optimizer.zero_grad(set_to_none=True)
 
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_amp):
             current_q = self.policy_net(states_t).gather(1, actions_t)
             with torch.no_grad():
-                next_q = self.target_net(next_states_t).max(dim=1, keepdim=True)[0]
+                # Double DQN: policy_net sceglie l'azione, target_net ne valuta il Q-value
+                next_actions = self.policy_net(next_states_t).argmax(dim=1, keepdim=True)
+                next_q = self.target_net(next_states_t).gather(1, next_actions)
                 target_q = rewards_t + (1.0 - dones_t) * self.gamma * next_q
             loss = self.criterion(current_q, target_q)
 
@@ -364,6 +382,7 @@ class GridDQNAgent:
             "optimizer_state": self.optimizer.state_dict(),
             "episodes_done": self.episodes_done,
             "epsilon": self.epsilon,
+            "in_channels": self.in_channels,
         }
         torch.save(checkpoint, Path(path))
 
@@ -372,12 +391,17 @@ class GridDQNAgent:
         if not file_path.exists():
             return False
         checkpoint = torch.load(file_path, map_location=self.device)
-        self.policy_net.load_state_dict(checkpoint["policy_state"])
-        self.target_net.load_state_dict(
-            checkpoint.get("target_state", checkpoint["policy_state"])
-        )
-        if "optimizer_state" in checkpoint:
-            self.optimizer.load_state_dict(checkpoint["optimizer_state"])
+        if checkpoint.get("in_channels", self.in_channels) != self.in_channels:
+            return False
+        try:
+            self.policy_net.load_state_dict(checkpoint["policy_state"])
+            self.target_net.load_state_dict(
+                checkpoint.get("target_state", checkpoint["policy_state"])
+            )
+            if "optimizer_state" in checkpoint:
+                self.optimizer.load_state_dict(checkpoint["optimizer_state"])
+        except RuntimeError:
+            return False
         self.episodes_done = int(checkpoint.get("episodes_done", 0))
         self.epsilon = float(checkpoint.get("epsilon", self.epsilon_min))
         self.target_net.eval()

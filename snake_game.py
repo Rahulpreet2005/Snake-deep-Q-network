@@ -33,6 +33,7 @@ class RewardConfig:
     game_over: float = -10.0
     step: float = -0.05
     food: float = 10.0
+    distance_shaping: float = 0.0
 
 
 @dataclass
@@ -73,11 +74,16 @@ class SnakeEnv:
     def reward_game_over(self) -> float:
         return self.rewards.game_over
 
-    def reward_step(self) -> float:
-        return self.rewards.step
+    def reward_step(self, delta_dist: float = 0.0) -> float:
+        return self.rewards.step + (self.rewards.distance_shaping * delta_dist)
 
     def reward_food(self) -> float:
         return self.rewards.food
+
+    def _manhattan_food(self, pt: Point) -> int:
+        if self.food == (-1, -1):
+            return 0
+        return abs(pt[0] - self.food[0]) + abs(pt[1] - self.food[1])
 
     def reset(self) -> List[float]:
         cx, cy = self.width // 2, self.height // 2
@@ -119,6 +125,7 @@ class SnakeEnv:
 
     def step(self, action: Action) -> StepResult:
         self.steps += 1
+        old_dist = self._manhattan_food(self.snake[0])
         self.direction = self._turn(action)
         dx, dy = _DIR_VECTORS[self.direction]
         hx, hy = self.snake[0]
@@ -140,7 +147,9 @@ class SnakeEnv:
             self._place_food()
         else:
             self.snake.pop()
-            reward = self.reward_step()
+            new_dist = self._manhattan_food(new_head)
+            delta_dist = float(old_dist - new_dist)
+            reward = self.reward_step(delta_dist=delta_dist)
 
         if self.steps > 100 * len(self.snake):
             return StepResult(
@@ -169,6 +178,7 @@ class SnakeEnv:
     def step_direction(self, direction: Direction) -> StepResult:
         self.set_direction(direction)
         self.steps += 1
+        old_dist = self._manhattan_food(self.snake[0])
         dx, dy = _DIR_VECTORS[self.direction]
         hx, hy = self.snake[0]
         new_head = (hx + dx, hy + dy)
@@ -188,7 +198,8 @@ class SnakeEnv:
             self._place_food()
         else:
             self.snake.pop()
-            reward = self.reward_step()
+            new_dist = self._manhattan_food(new_head)
+            reward = self.reward_step(delta_dist=float(old_dist - new_dist))
 
         return StepResult(
             state=self.get_state(),
@@ -198,7 +209,7 @@ class SnakeEnv:
         )
 
     def get_state(self) -> List[float]:
-        """Stato compatto a 11 valori."""
+        """Stato compatto a 11 valori (invariato per AI 1)."""
         hx, hy = self.snake[0]
 
         def pt_in_dir(d: Direction) -> Point:
@@ -240,19 +251,22 @@ class SnakeEnv:
 
     def get_grid_state(self) -> List[List[List[float]]]:
         """
-        Griglia intera con 3 canali: [canale][y][x]
+        Griglia a 4 canali [canale][y][x] per AI 2:
         - canale 0: corpo del serpente
         - canale 1: testa del serpente
         - canale 2: cibo
+        - canale 3: direzione normalizzata della testa (0.25, 0.5, 0.75, 1.0)
         """
         body_ch = [[0.0] * self.width for _ in range(self.height)]
         head_ch = [[0.0] * self.width for _ in range(self.height)]
         food_ch = [[0.0] * self.width for _ in range(self.height)]
+        dir_ch = [[0.0] * self.width for _ in range(self.height)]
 
         for i, (x, y) in enumerate(self.snake):
             if 0 <= x < self.width and 0 <= y < self.height:
                 if i == 0:
                     head_ch[y][x] = 1.0
+                    dir_ch[y][x] = (int(self.direction) + 1) / 4.0
                 else:
                     body_ch[y][x] = 1.0
 
@@ -260,4 +274,4 @@ class SnakeEnv:
         if 0 <= fx < self.width and 0 <= fy < self.height:
             food_ch[fy][fx] = 1.0
 
-        return [body_ch, head_ch, food_ch]
+        return [body_ch, head_ch, food_ch, dir_ch]
