@@ -643,6 +643,22 @@ def run_choose_ai(
             if wait <= 0:
                 return pending
 
+def draw_checkbox(
+    screen: pygame.Surface,
+    font: pygame.font.Font,
+    rect: pygame.Rect,
+    label: str,
+    checked: bool,
+) -> None:
+    pygame.draw.rect(screen, (60, 68, 82), rect, border_radius=4)
+    pygame.draw.rect(screen, (200, 210, 225), rect, width=2, border_radius=4)
+    if checked:
+        pygame.draw.line(screen, (90, 220, 140), (rect.x + 5, rect.y + 11), (rect.x + 10, rect.y + 17), 3)
+        pygame.draw.line(screen, (90, 220, 140), (rect.x + 10, rect.y + 17), (rect.x + 20, rect.y + 5), 3)
+
+    text = font.render(label, True, (235, 240, 248))
+    screen.blit(text, (rect.right + 10, rect.y + 2))
+
 
 def run_menu(
     screen: pygame.Surface,
@@ -663,11 +679,17 @@ def run_menu(
     status = f"Device: {device_name}   ·   AI1: {'OK' if has_ai1 else 'NO'}   ·   AI2: {'OK' if has_ai2 else 'NO'}"
     footer = fonts["small"].render("1-4: scorciatoie", True, TEXT_MUTED)
 
+    use_fixed_seeds = True
+    seed_box = pygame.Rect(40, HEIGHT - 62, 24, 24)
+
+
     while True:
         dt = clock.tick(60) / 1000.0
         mouse_pos = pygame.mouse.get_pos()
         draw_menu_shell(screen, fonts, "DEEP Q-NETWORK", "SNAKE DQN", status)
         draw_card_list(screen, fonts, cards, mouse_pos, dt, 150, 92)
+        draw_checkbox(screen, fonts["small"], seed_box, "Seed fissi (42, 101, ...)", use_fixed_seeds)
+
         screen.blit(footer, footer.get_rect(center=(WIDTH // 2, HEIGHT - 22)))
         pygame.display.flip()
 
@@ -675,6 +697,11 @@ def run_menu(
             if event.type == pygame.QUIT:
                 pygame.quit()
                 sys.exit()
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if seed_box.collidepoint(event.pos):
+                    use_fixed_seeds = not use_fixed_seeds
+                    continue
+
             action = handle_card_events(
                 event,
                 cards,

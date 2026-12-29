@@ -1,0 +1,13 @@
+14:58:55 ciclo=50 avg=0.20 best=2 min=0
+14:59:14 ciclo=100 avg=0.14 best=1 min=0
+14:59:40 ciclo=150 avg=0.30 best=2 min=0
+15:00:03 ciclo=200 avg=0.10 best=1 min=0
+15:00:24 ciclo=250 avg=0.22 best=2 min=0
+15:00:46 ciclo=300 avg=0.38 best=2 min=0
+15:01:49 ciclo=350 avg=0.38 best=2 min=0
+15:03:00 ciclo=400 avg=0.84 best=2 min=0
+15:03:55 ciclo=450 avg=1.28 best=3 min=0
+15:05:15 ciclo=500 avg=1.72 best=3 min=0
+15:06:38 ciclo=550 avg=1.82 best=3 min=0
+15:08:12 ciclo=600 avg=1.78 best=3 min=0
+15:09:24 ciclo=650 avg=1.86 best=3 min=0
