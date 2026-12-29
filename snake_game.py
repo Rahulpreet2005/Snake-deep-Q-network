@@ -36,9 +36,9 @@ _DIR_VECTORS = {
 @dataclass
 class RewardConfig:
     game_over: float = -10.0
-    step: float = -0.05
+    step: float = -0.02
     food: float = 10.0
-    distance_shaping: float = 0.0
+    distance_shaping: float = 0.05
 
 
 @dataclass
