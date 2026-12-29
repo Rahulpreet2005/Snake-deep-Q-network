@@ -7,6 +7,7 @@ from typing import Dict, List, Optional, TextIO, Tuple
 import pygame
 
 from dqn_agent import DQNAgent, GridDQNAgent, get_device
+from heuristic_player import HeuristicPlayer
 from snake_game import (
     CHECKPOINT_AI1,
     CHECKPOINT_AI2,
@@ -526,9 +527,9 @@ def draw_card_list(
     dt: float,
     start_y: int,
     gap: int,
+    card_h: int = 66,
 ) -> None:
     card_w = 420
-    card_h = 66
     for i, card in enumerate(cards):
         base = pygame.Rect((WIDTH - card_w) // 2, start_y + i * gap, card_w, card_h)
         target = 1.0 if base.collidepoint(mouse_pos) else 0.0
@@ -548,13 +549,14 @@ def draw_card_list(
         border = lerp_color(CARD_BORDER, card["accent"], min(1.0, h * 0.85 + p * 0.5))
         draw_panel(screen, rect, fill=fill, border=border, radius=16)
 
-        bar = pygame.Rect(rect.x + 14, rect.y + 14, 4, rect.h - 28)
+        offset_y = (card_h - 66) // 2
+        bar = pygame.Rect(rect.x + 14, rect.centery - (rect.h - 28) // 2, 4, rect.h - 28)
         pygame.draw.rect(screen, card["accent"], bar, border_radius=2)
 
         title = fonts["card_title"].render(card["title"], True, TEXT_COLOR)
-        screen.blit(title, (rect.x + 32, rect.y + 11))
+        screen.blit(title, (rect.x + 32, rect.y + 11 + offset_y))
         sub = fonts["card_sub"].render(card["subtitle"], True, TEXT_MUTED)
-        screen.blit(sub, (rect.x + 32, rect.y + 40))
+        screen.blit(sub, (rect.x + 32, rect.y + 40 + offset_y))
 
         arrow = fonts["card_title"].render("›", True, lerp_color(TEXT_MUTED, card["accent"], h))
         screen.blit(
@@ -655,19 +657,25 @@ def run_menu(
     cards = [
         make_card("Addestramento", "Allena AI 1 oppure AI 2", ACCENT, "train"),
         make_card("Gioca con IA", "Affronta AI 1 oppure AI 2", ACCENT_SOFT, "play"),
+        make_card(
+            "Giocatore euristico",
+            "Regole deterministiche · senza AI",
+            (92, 204, 222),
+            "heuristic",
+        ),
         make_card("Gioca manualmente", "Frecce o WASD", (244, 178, 92), "manual"),
         make_card("Esci", "Chiudi l'applicazione", (226, 96, 110), "exit"),
     ]
     pending: Optional[str] = None
     wait = 0.0
     status = f"Device: {device_name}   ·   AI1: {'OK' if has_ai1 else 'NO'}   ·   AI2: {'OK' if has_ai2 else 'NO'}"
-    footer = fonts["small"].render("1-4: scorciatoie", True, TEXT_MUTED)
+    footer = fonts["small"].render("1-5: scorciatoie", True, TEXT_MUTED)
 
     while True:
         dt = clock.tick(60) / 1000.0
         mouse_pos = pygame.mouse.get_pos()
         draw_menu_shell(screen, fonts, "DEEP Q-NETWORK", "SNAKE DQN", status)
-        draw_card_list(screen, fonts, cards, mouse_pos, dt, 150, 92)
+        draw_card_list(screen, fonts, cards, mouse_pos, dt, 161, 68, card_h=58)
         screen.blit(footer, footer.get_rect(center=(WIDTH // 2, HEIGHT - 22)))
         pygame.display.flip()
 
@@ -681,8 +689,9 @@ def run_menu(
                 {
                     pygame.K_1: "train",
                     pygame.K_2: "play",
-                    pygame.K_3: "manual",
-                    pygame.K_4: "exit",
+                    pygame.K_3: "heuristic",
+                    pygame.K_4: "manual",
+                    pygame.K_5: "exit",
                 },
             )
             if action is not None:
@@ -753,6 +762,30 @@ def run_manual(
             env.reset()
             pending_dir = env.direction
         clock.tick(12)
+
+
+def run_heuristic_play(
+    screen: pygame.Surface, clock: pygame.time.Clock, fonts: Dict[str, pygame.font.Font]
+) -> None:
+    env = make_env_ai1()
+    player = HeuristicPlayer()
+    label = "Giocatore euristico"
+
+    while True:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                return
+
+        action = player.choose_action(env)
+        res = env.step(action)
+        draw_board(screen, fonts, env, label)
+        if res.done:
+            pygame.time.wait(300)
+            env.reset()
+        clock.tick(18)
 
 
 def run_ai1_play(
@@ -1025,6 +1058,9 @@ def main() -> None:
             sys.exit()
         if choice == "manual":
             run_manual(screen, clock, fonts)
+            continue
+        if choice == "heuristic":
+            run_heuristic_play(screen, clock, fonts)
             continue
 
         ai = run_choose_ai(
