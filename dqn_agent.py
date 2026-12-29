@@ -432,3 +432,41 @@ class GridDQNAgent:
         self.epsilon = float(checkpoint.get("epsilon", self.epsilon_min))
         self.target_net.eval()
         return True
+
+
+
+"""
+class GridQNetwork(nn.Module):
+    def __init__(
+        self,
+        in_channels: int = 4,
+        grid_w: int = GRID_SIZE,
+        grid_h: int = GRID_SIZE,
+        output_dim: int = 3,
+    ):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_channels, 32, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(32, 64, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(),
+        )
+        with torch.no_grad():
+            flat_dim = self.conv(
+                torch.zeros(1, in_channels, grid_h, grid_w)
+            ).numel()
+        self.head = nn.Sequential(
+            nn.Linear(flat_dim, 256),
+            nn.ReLU(),
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Linear(128, output_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        feat = self.conv(x).reshape(x.shape[0], -1)
+        return self.head(feat)
+
+"""

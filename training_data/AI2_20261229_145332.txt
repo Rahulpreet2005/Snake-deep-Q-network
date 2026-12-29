@@ -1,4 +1,0 @@
-14:54:05 ciclo=17400 avg=9.88 best=23 min=1
-14:54:47 ciclo=17450 avg=11.64 best=29 min=2
-14:55:26 ciclo=17500 avg=10.70 best=21 min=1
-14:56:09 ciclo=17550 avg=11.62 best=23 min=1
