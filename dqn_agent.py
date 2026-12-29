@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from snake_game import Action
+from snake_game import CHECKPOINT_AI1, CHECKPOINT_AI2, GRID_SIZE, Action
 
 FeatureTransition = Tuple[List[float], int, float, List[float], bool]
 GridState = List[List[List[float]]]
@@ -49,19 +49,21 @@ class GridQNetwork(nn.Module):
     def __init__(
         self,
         in_channels: int = 4,
-        grid_w: int = 20,
-        grid_h: int = 20,
+        grid_w: int = GRID_SIZE,
+        grid_h: int = GRID_SIZE,
         output_dim: int = 3,
     ):
         super().__init__()
         self.conv = nn.Sequential(
             nn.Conv2d(in_channels, 32, kernel_size=3, padding=1),
             nn.ReLU(),
-            nn.Conv2d(32, 64, kernel_size=3, padding=1),
+            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
             nn.ReLU(),
-            nn.AdaptiveAvgPool2d((6, 6)),
         )
-        flat_dim = 64 * 6 * 6
+        with torch.no_grad():
+            flat_dim = self.conv(
+                torch.zeros(1, in_channels, grid_h, grid_w)
+            ).numel()
         self.head = nn.Sequential(
             nn.Linear(flat_dim, 256),
             nn.ReLU(),
@@ -69,7 +71,7 @@ class GridQNetwork(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        feat = self.conv(x).flatten(start_dim=1)
+        feat = self.conv(x).reshape(x.shape[0], -1)
         return self.head(feat)
 
 
@@ -196,7 +198,7 @@ class DQNAgent:
         if self.episodes_done % self.target_sync_episodes == 0:
             self.target_net.load_state_dict(self.policy_net.state_dict())
 
-    def save(self, path: str | Path = "snake_dqn.pt") -> None:
+    def save(self, path: str | Path = CHECKPOINT_AI1) -> None:
         checkpoint = {
             "policy_state": self.policy_net.state_dict(),
             "target_state": self.target_net.state_dict(),
@@ -206,7 +208,7 @@ class DQNAgent:
         }
         torch.save(checkpoint, Path(path))
 
-    def load(self, path: str | Path = "snake_dqn.pt") -> bool:
+    def load(self, path: str | Path = CHECKPOINT_AI1) -> bool:
         file_path = Path(path)
         if not file_path.exists():
             return False
@@ -229,8 +231,8 @@ class GridDQNAgent:
     def __init__(
         self,
         in_channels: int = 4,
-        grid_w: int = 20,
-        grid_h: int = 20,
+        grid_w: int = GRID_SIZE,
+        grid_h: int = GRID_SIZE,
         action_dim: int = 3,
         lr: float = 3e-4,
         gamma: float = 0.95,
@@ -246,7 +248,15 @@ class GridDQNAgent:
         self.device = get_device(device)
         configure_gpu_backends(self.device)
         self.use_amp = use_amp and self.device.type == "cuda"
-        self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
+        self.use_bf16 = (
+            self.use_amp
+            and hasattr(torch.cuda, "is_bf16_supported")
+            and torch.cuda.is_bf16_supported()
+        )
+        self.amp_dtype = torch.bfloat16 if self.use_bf16 else torch.float16
+        self.use_scaler = self.use_amp and not self.use_bf16
+        self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_scaler)
+        self.use_channels_last = self.device.type == "cuda"
 
         self.in_channels = in_channels
         self.grid_w = grid_w
@@ -269,18 +279,28 @@ class GridDQNAgent:
         self.target_net = GridQNetwork(in_channels, grid_w, grid_h, action_dim).to(
             self.device
         )
+        if self.use_channels_last:
+            self.policy_net = self.policy_net.to(memory_format=torch.channels_last)
+            self.target_net = self.target_net.to(memory_format=torch.channels_last)
         self.target_net.load_state_dict(self.policy_net.state_dict())
         self.target_net.eval()
 
-        self.optimizer = optim.Adam(self.policy_net.parameters(), lr=lr)
+        adam_kwargs = {"lr": lr}
+        if self.device.type == "cuda":
+            adam_kwargs["fused"] = True
+        self.optimizer = optim.Adam(self.policy_net.parameters(), **adam_kwargs)
         self.criterion = nn.SmoothL1Loss()
 
         shape = (memory_size, in_channels, grid_h, grid_w)
-        self.states_buf = np.zeros(shape, dtype=np.float32)
-        self.next_states_buf = np.zeros(shape, dtype=np.float32)
-        self.actions_buf = np.zeros(memory_size, dtype=np.int64)
-        self.rewards_buf = np.zeros(memory_size, dtype=np.float32)
-        self.dones_buf = np.zeros(memory_size, dtype=np.float32)
+        # Replay buffer residente su device (float16 su CUDA ~= 640 MB per 100k transizioni)
+        self.buf_dtype = torch.float16 if self.device.type == "cuda" else torch.float32
+        self.states_buf = torch.zeros(shape, dtype=self.buf_dtype, device=self.device)
+        self.next_states_buf = torch.zeros(
+            shape, dtype=self.buf_dtype, device=self.device
+        )
+        self.actions_buf = torch.zeros(memory_size, dtype=torch.int64, device=self.device)
+        self.rewards_buf = torch.zeros(memory_size, dtype=torch.float32, device=self.device)
+        self.dones_buf = torch.zeros(memory_size, dtype=torch.float32, device=self.device)
         self.mem_pos = 0
         self.mem_size = 0
 
@@ -293,8 +313,12 @@ class GridDQNAgent:
         done: bool,
     ) -> None:
         idx = self.mem_pos
-        self.states_buf[idx] = np.asarray(grid, dtype=np.float32)
-        self.next_states_buf[idx] = np.asarray(next_grid, dtype=np.float32)
+        self.states_buf[idx].copy_(
+            torch.as_tensor(grid, dtype=self.buf_dtype, device=self.device)
+        )
+        self.next_states_buf[idx].copy_(
+            torch.as_tensor(next_grid, dtype=self.buf_dtype, device=self.device)
+        )
         self.actions_buf[idx] = int(action)
         self.rewards_buf[idx] = float(reward)
         self.dones_buf[idx] = float(done)
@@ -309,43 +333,39 @@ class GridDQNAgent:
         grid_t = torch.as_tensor(
             grid, dtype=torch.float32, device=self.device
         ).unsqueeze(0)
+        if self.use_channels_last:
+            grid_t = grid_t.to(memory_format=torch.channels_last)
         with torch.inference_mode():
-            q_values = self.policy_net(grid_t)
+            with torch.amp.autocast(
+                "cuda", dtype=self.amp_dtype, enabled=self.use_amp
+            ):
+                q_values = self.policy_net(grid_t)
             best_idx = int(torch.argmax(q_values, dim=1).item())
         return Action(best_idx)
 
-    def train_step(self) -> float | None:
+    def train_step(self, return_loss: bool = False) -> float | None:
         if self.mem_size < self.batch_size:
             return None
 
-        idxs = np.random.randint(0, self.mem_size, size=self.batch_size)
-        non_blocking = self.device.type == "cuda"
-
-        states_t = torch.from_numpy(self.states_buf[idxs]).to(
-            self.device, non_blocking=non_blocking
+        idxs = torch.randint(
+            0, self.mem_size, (self.batch_size,), device=self.device
         )
-        next_states_t = torch.from_numpy(self.next_states_buf[idxs]).to(
-            self.device, non_blocking=non_blocking
-        )
-        actions_t = (
-            torch.from_numpy(self.actions_buf[idxs])
-            .to(self.device, non_blocking=non_blocking)
-            .unsqueeze(1)
-        )
-        rewards_t = (
-            torch.from_numpy(self.rewards_buf[idxs])
-            .to(self.device, non_blocking=non_blocking)
-            .unsqueeze(1)
-        )
-        dones_t = (
-            torch.from_numpy(self.dones_buf[idxs])
-            .to(self.device, non_blocking=non_blocking)
-            .unsqueeze(1)
-        )
+        states_t = self.states_buf[idxs]
+        next_states_t = self.next_states_buf[idxs]
+        if self.use_channels_last:
+            states_t = states_t.to(
+                dtype=torch.float32, memory_format=torch.channels_last
+            )
+            next_states_t = next_states_t.to(
+                dtype=torch.float32, memory_format=torch.channels_last
+            )
+        actions_t = self.actions_buf[idxs].unsqueeze(1)
+        rewards_t = self.rewards_buf[idxs].unsqueeze(1)
+        dones_t = self.dones_buf[idxs].unsqueeze(1)
 
         self.optimizer.zero_grad(set_to_none=True)
 
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_amp):
+        with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_amp):
             current_q = self.policy_net(states_t).gather(1, actions_t)
             with torch.no_grad():
                 # Double DQN: policy_net sceglie l'azione, target_net ne valuta il Q-value
@@ -354,7 +374,7 @@ class GridDQNAgent:
                 target_q = rewards_t + (1.0 - dones_t) * self.gamma * next_q
             loss = self.criterion(current_q, target_q)
 
-        if self.use_amp:
+        if self.use_scaler:
             self.scaler.scale(loss).backward()
             self.scaler.unscale_(self.optimizer)
             nn.utils.clip_grad_norm_(self.policy_net.parameters(), max_norm=5.0)
@@ -365,7 +385,7 @@ class GridDQNAgent:
             nn.utils.clip_grad_norm_(self.policy_net.parameters(), max_norm=5.0)
             self.optimizer.step()
 
-        return float(loss.item())
+        return float(loss.item()) if return_loss else None
 
     def end_episode(self) -> None:
         self.episodes_done += 1
@@ -375,7 +395,7 @@ class GridDQNAgent:
         if self.episodes_done % self.target_sync_episodes == 0:
             self.target_net.load_state_dict(self.policy_net.state_dict())
 
-    def save(self, path: str | Path = "snake_dqn_grid.pt") -> None:
+    def save(self, path: str | Path = CHECKPOINT_AI2) -> None:
         checkpoint = {
             "policy_state": self.policy_net.state_dict(),
             "target_state": self.target_net.state_dict(),
@@ -383,15 +403,21 @@ class GridDQNAgent:
             "episodes_done": self.episodes_done,
             "epsilon": self.epsilon,
             "in_channels": self.in_channels,
+            "grid_w": self.grid_w,
+            "grid_h": self.grid_h,
         }
         torch.save(checkpoint, Path(path))
 
-    def load(self, path: str | Path = "snake_dqn_grid.pt") -> bool:
+    def load(self, path: str | Path = CHECKPOINT_AI2) -> bool:
         file_path = Path(path)
         if not file_path.exists():
             return False
         checkpoint = torch.load(file_path, map_location=self.device)
-        if checkpoint.get("in_channels", self.in_channels) != self.in_channels:
+        if (
+            checkpoint.get("in_channels", self.in_channels) != self.in_channels
+            or checkpoint.get("grid_w", self.grid_w) != self.grid_w
+            or checkpoint.get("grid_h", self.grid_h) != self.grid_h
+        ):
             return False
         try:
             self.policy_net.load_state_dict(checkpoint["policy_state"])

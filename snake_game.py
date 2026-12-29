@@ -3,8 +3,13 @@ from dataclasses import dataclass
 from enum import IntEnum
 import random
 from typing import Deque, List, Optional, Tuple
+import numpy as np
 
 Point = Tuple[int, int]
+
+GRID_SIZE = 10
+CHECKPOINT_AI1 = "snake_dqn.pt"
+CHECKPOINT_AI2 = "snake_dqn_grid_10x10.pt"
 
 
 class Action(IntEnum):
@@ -46,7 +51,7 @@ class StepResult:
 
 @dataclass
 class GridStepResult:
-    grid: List[List[List[float]]]
+    grid: np.ndarray
     reward: float
     done: bool
     score: int
@@ -55,8 +60,8 @@ class GridStepResult:
 class SnakeEnv:
     def __init__(
         self,
-        width: int = 20,
-        height: int = 20,
+        width: int = GRID_SIZE,
+        height: int = GRID_SIZE,
         seed: Optional[int] = None,
         rewards: Optional[RewardConfig] = None,
     ):
@@ -120,10 +125,11 @@ class SnakeEnv:
         x, y = pt
         if x < 0 or x >= self.width or y < 0 or y >= self.height:
             return True
-        body = list(self.snake)[:-1]
-        return pt in body
+        if pt == self.snake[-1]:
+            return False
+        return pt in self.snake
 
-    def step(self, action: Action) -> StepResult:
+    def _advance(self, action: Action) -> Tuple[float, bool]:
         self.steps += 1
         old_dist = self._manhattan_food(self.snake[0])
         self.direction = self._turn(action)
@@ -132,12 +138,7 @@ class SnakeEnv:
         new_head = (hx + dx, hy + dy)
 
         if self.is_collision(new_head):
-            return StepResult(
-                state=self.get_state(),
-                reward=self.reward_game_over(),
-                done=True,
-                score=self.score,
-            )
+            return self.reward_game_over(), True
 
         self.snake.appendleft(new_head)
 
@@ -152,27 +153,26 @@ class SnakeEnv:
             reward = self.reward_step(delta_dist=delta_dist)
 
         if self.steps > 100 * len(self.snake):
-            return StepResult(
-                state=self.get_state(),
-                reward=self.reward_game_over(),
-                done=True,
-                score=self.score,
-            )
+            return self.reward_game_over(), True
 
+        return reward, False
+
+    def step(self, action: Action) -> StepResult:
+        reward, done = self._advance(action)
         return StepResult(
             state=self.get_state(),
             reward=reward,
-            done=False,
+            done=done,
             score=self.score,
         )
 
     def step_grid(self, action: Action) -> GridStepResult:
-        res = self.step(action)
+        reward, done = self._advance(action)
         return GridStepResult(
             grid=self.get_grid_state(),
-            reward=res.reward,
-            done=res.done,
-            score=res.score,
+            reward=reward,
+            done=done,
+            score=self.score,
         )
 
     def step_direction(self, direction: Direction) -> StepResult:
@@ -249,29 +249,26 @@ class SnakeEnv:
             food_d,
         ]
 
-    def get_grid_state(self) -> List[List[List[float]]]:
+    def get_grid_state(self) -> np.ndarray:
         """
-        Griglia a 4 canali [canale][y][x] per AI 2:
+        Griglia a 4 canali [canale, y, x] (float32) per AI 2:
         - canale 0: corpo del serpente
         - canale 1: testa del serpente
         - canale 2: cibo
         - canale 3: direzione normalizzata della testa (0.25, 0.5, 0.75, 1.0)
         """
-        body_ch = [[0.0] * self.width for _ in range(self.height)]
-        head_ch = [[0.0] * self.width for _ in range(self.height)]
-        food_ch = [[0.0] * self.width for _ in range(self.height)]
-        dir_ch = [[0.0] * self.width for _ in range(self.height)]
+        grid = np.zeros((4, self.height, self.width), dtype=np.float32)
 
         for i, (x, y) in enumerate(self.snake):
             if 0 <= x < self.width and 0 <= y < self.height:
                 if i == 0:
-                    head_ch[y][x] = 1.0
-                    dir_ch[y][x] = (int(self.direction) + 1) / 4.0
+                    grid[1, y, x] = 1.0
+                    grid[3, y, x] = (int(self.direction) + 1) / 4.0
                 else:
-                    body_ch[y][x] = 1.0
+                    grid[0, y, x] = 1.0
 
         fx, fy = self.food
         if 0 <= fx < self.width and 0 <= fy < self.height:
-            food_ch[fy][fx] = 1.0
+            grid[2, fy, fx] = 1.0
 
-        return [body_ch, head_ch, food_ch, dir_ch]
+        return grid
