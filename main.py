@@ -1,42 +1,99 @@
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 import math
+import random
 import sys
 import time
 from typing import Dict, List, Optional, TextIO, Tuple
 import pygame
 
+from benchmark import BenchmarkSession
 from dqn_agent import DQNAgent, GridDQNAgent, get_device
 from heuristic_player import HeuristicPlayer
+from reporting import (
+    DEFAULT_PROFILE,
+    PRESET_NAMES,
+    REWARD_PRESETS,
+    RunMetadata,
+    TRAINING_DATA_DIR,
+    TrainingSeries,
+    draw_training_chart,
+    save_benchmark_report,
+    save_training_report,
+)
+from seeds import FIXED_SEEDS, episode_seed, format_seeds, parse_seeds, set_seed
 from snake_game import (
     CHECKPOINT_AI1,
     CHECKPOINT_AI2,
     Direction,
     GRID_SIZE,
-    RewardConfig,
     SnakeEnv,
 )
 
 CELL_SIZE = 40
 GRID_W = GRID_SIZE
 GRID_H = GRID_SIZE
-HUD_H = 48
+HUD_H = 52
 GRID_PX_W = GRID_W * CELL_SIZE
 GRID_PX_H = GRID_H * CELL_SIZE
-PAD = 20
-BOARD_GAP = 10
-PANEL_GAP = 18
-SIDE_W = 264
-PANEL_EXTRA_H = 120
+PAD = 28
+BOARD_GAP = 14
+PANEL_GAP = 24
+SIDE_W = 320
+PANEL_EXTRA_H = 156
 MENU_EXTRA_H = 40
-WIDTH = PAD * 2 + GRID_PX_W + PANEL_GAP + SIDE_W
-HEIGHT = PAD * 2 + HUD_H + BOARD_GAP + GRID_PX_H + MENU_EXTRA_H
+MIN_WIDTH = 1280
+MIN_HEIGHT = 820
+WIDTH = max(MIN_WIDTH, PAD * 2 + GRID_PX_W + PANEL_GAP + SIDE_W)
+HEIGHT = max(MIN_HEIGHT, PAD * 2 + HUD_H + BOARD_GAP + GRID_PX_H + MENU_EXTRA_H)
+
+HEADER_H = 152
+FOOTER_H = 52
+CONTENT_GAP = 20
+INNER_PAD = 24
 
 WEIGHTS_AI1 = CHECKPOINT_AI1
 WEIGHTS_AI2 = CHECKPOINT_AI2
-TRAINING_DATA_DIR = "training_data"
 LOG_EVERY_CYCLES = 50
 LOG_BUFFER_SIZE = 8192
+MAX_GAMES = 10_000
+
+
+@dataclass
+class AppState:
+    use_fixed_seeds: bool = True
+    seeds_text: str = field(default_factory=lambda: format_seeds(FIXED_SEEDS))
+    seeds: List[int] = field(default_factory=lambda: list(FIXED_SEEDS))
+    n_games_text: str = "100"
+    n_games: int = 100
+    preset: str = DEFAULT_PROFILE["ai1"]
+    preset_overridden: bool = False
+    focus: Optional[str] = None
+    error: str = ""
+    status: str = ""
+
+    def active_preset(self, ai: str) -> str:
+        return self.preset if self.preset_overridden else DEFAULT_PROFILE[ai]
+
+    def validate(self, include_games: bool = True) -> bool:
+        seeds, error = parse_seeds(self.seeds_text)
+        if error:
+            self.error = error
+            return False
+        self.seeds = seeds
+        if include_games:
+            try:
+                value = int(self.n_games_text.strip())
+            except ValueError:
+                self.error = "N partite non valido"
+                return False
+            if not 1 <= value <= MAX_GAMES:
+                self.error = f"N partite deve essere tra 1 e {MAX_GAMES}"
+                return False
+            self.n_games = value
+        self.error = ""
+        return True
 
 BG_TOP = (12, 15, 24)
 BG_BOTTOM = (20, 24, 38)
@@ -83,15 +140,55 @@ def make_font(size: int, weight: str = "regular") -> pygame.font.Font:
 
 def make_fonts() -> Dict[str, pygame.font.Font]:
     return {
-        "title": make_font(42, "bold"),
+        "title": make_font(44, "bold"),
         "eyebrow": make_font(13, "semibold"),
         "card_title": make_font(22, "semibold"),
         "card_sub": make_font(14, "regular"),
         "hud": make_font(16, "medium"),
         "label": make_font(13, "medium"),
         "value": make_font(24, "semibold"),
+        "metric": make_font(20, "semibold"),
+        "metric_label": make_font(13, "semibold"),
         "small": make_font(12, "regular"),
     }
+
+
+def fit_text(font: pygame.font.Font, text: str, max_width: int) -> str:
+    if max_width <= 0:
+        return ""
+    if font.size(text)[0] <= max_width:
+        return text
+    ellipsis = "…"
+    trimmed = text
+    while trimmed and font.size(trimmed + ellipsis)[0] > max_width:
+        trimmed = trimmed[:-1]
+    return (trimmed + ellipsis) if trimmed else ellipsis
+
+
+def draw_text_clipped(
+    screen: pygame.Surface,
+    font: pygame.font.Font,
+    text: str,
+    color: Tuple[int, int, int],
+    rect: pygame.Rect,
+    align: str = "left",
+    valign: str = "middle",
+) -> pygame.Rect:
+    label = font.render(fit_text(font, text, rect.w), True, color)
+    if align == "center":
+        x = rect.centerx - label.get_width() // 2
+    elif align == "right":
+        x = rect.right - label.get_width()
+    else:
+        x = rect.x
+    if valign == "top":
+        y = rect.y
+    elif valign == "bottom":
+        y = rect.bottom - label.get_height()
+    else:
+        y = rect.centery - label.get_height() // 2
+    screen.blit(label, (x, y))
+    return label.get_rect(topleft=(x, y))
 
 
 def lerp_color(a: Tuple[int, int, int], b: Tuple[int, int, int], t: float) -> Tuple[int, int, int]:
@@ -297,16 +394,30 @@ def training_board_rect() -> pygame.Rect:
 def training_panel_rect() -> pygame.Rect:
     board = training_board_rect()
     panel_h = GRID_PX_H + PANEL_EXTRA_H
-    panel_y = max(4, (HEIGHT - panel_h) // 2)
+    panel_y = max(8, (HEIGHT - panel_h) // 2)
     return pygame.Rect(board.right + PANEL_GAP, panel_y, SIDE_W, panel_h)
 
 
 def learning_button_rect() -> pygame.Rect:
     panel = training_panel_rect()
-    return pygame.Rect(panel.x + 18, panel.bottom - 64, panel.w - 36, 34)
+    return pygame.Rect(panel.x + 22, panel.bottom - 74, panel.w - 44, 36)
 
 
-def open_training_log(ai_tag: str) -> Tuple[Path, TextIO]:
+def training_save_button_rect() -> pygame.Rect:
+    panel = training_panel_rect()
+    return pygame.Rect(panel.x + 22, panel.bottom - 120, panel.w - 44, 34)
+
+
+def graph_overlay_rect() -> pygame.Rect:
+    return pygame.Rect(PAD, 18, WIDTH - 2 * PAD, HEIGHT - 36)
+
+
+def graph_save_button_rect() -> pygame.Rect:
+    overlay = graph_overlay_rect()
+    return pygame.Rect(overlay.right - 228, overlay.bottom - 56, 204, 36)
+
+
+def open_training_log(ai_tag: str, meta: RunMetadata) -> Tuple[Path, TextIO]:
     data_dir = Path(TRAINING_DATA_DIR)
     data_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -315,70 +426,42 @@ def open_training_log(ai_tag: str) -> Tuple[Path, TextIO]:
     while path.exists():
         path = data_dir / f"{ai_tag}_{stamp}_{suffix}.txt"
         suffix += 1
-    return path, open(path, "w", buffering=LOG_BUFFER_SIZE, encoding="utf-8")
+    handle = open(path, "w", buffering=LOG_BUFFER_SIZE, encoding="utf-8")
+    handle.write("\n".join(meta.header_lines()) + "\n\n")
+    return path, handle
 
 
 def draw_learning_graph(
     screen: pygame.Surface,
     fonts: Dict[str, pygame.font.Font],
     rect: pygame.Rect,
-    curve: List[Tuple[int, float]],
+    series: TrainingSeries,
+    meta: RunMetadata,
 ) -> None:
     overlay = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
-    overlay.fill((14, 18, 28, 240))
+    overlay.fill((14, 18, 28, 246))
     screen.blit(overlay, rect)
     pygame.draw.rect(screen, CARD_BORDER, rect, width=1, border_radius=16)
 
-    title = fonts["card_title"].render("Apprendimento", True, TEXT_COLOR)
-    screen.blit(title, (rect.x + 22, rect.y + 18))
-    sub = fonts["card_sub"].render("Media del punteggio per ciclo", True, TEXT_MUTED)
-    screen.blit(sub, (rect.x + 22, rect.y + 47))
+    title = fonts["card_title"].render(
+        f"Apprendimento · {meta.model} ({meta.model_label})", True, TEXT_COLOR
+    )
+    screen.blit(title, (rect.x + 28, rect.y + 20))
+    sub = fonts["card_sub"].render(
+        "Score episodio · Average · Best cumulativo", True, TEXT_MUTED
+    )
+    screen.blit(sub, (rect.x + 28, rect.y + 52))
 
-    plot = pygame.Rect(rect.x + 46, rect.y + 80, rect.w - 68, rect.h - 124)
-    pygame.draw.rect(screen, (22, 27, 40), plot, border_radius=10)
-    pygame.draw.rect(screen, (42, 49, 68), plot, width=1, border_radius=10)
+    meta_y = rect.y + 82
+    for line in meta.png_lines():
+        color = ACCENT if line.startswith("Seeds:") else TEXT_MUTED
+        screen.blit(fonts["small"].render(line, True, color), (rect.x + 28, meta_y))
+        meta_y += 20
 
-    if not curve:
-        empty = fonts["card_sub"].render(
-            f"In attesa dei primi {LOG_EVERY_CYCLES} cicli...", True, TEXT_MUTED
-        )
-        screen.blit(empty, empty.get_rect(center=plot.center))
-        return
+    plot = pygame.Rect(rect.x + 28, rect.y + 196, rect.w - 56, rect.h - 268)
+    draw_training_chart(screen, plot, series, fonts["small"], fonts["label"])
 
-    values = [v for _, v in curve]
-    lo, hi = min(values), max(values)
-    if hi - lo < 1e-6:
-        lo -= 1.0
-        hi += 1.0
-    else:
-        pad = (hi - lo) * 0.1
-        lo -= pad
-        hi += pad
-
-    for i in range(5):
-        y = plot.y + int(plot.h * i / 4)
-        pygame.draw.line(screen, (36, 43, 60), (plot.x, y), (plot.right, y))
-        tick = fonts["small"].render(f"{hi - (hi - lo) * i / 4:.1f}", True, TEXT_MUTED)
-        screen.blit(tick, (plot.x - tick.get_width() - 8, y - tick.get_height() // 2))
-
-    first, last = curve[0][0], curve[-1][0]
-    span = max(1, last - first)
-    points = [
-        (
-            int(plot.x + (cycle - first) / span * plot.w),
-            int(plot.bottom - (val - lo) / (hi - lo) * plot.h),
-        )
-        for cycle, val in curve
-    ]
-    if len(points) >= 2:
-        pygame.draw.lines(screen, ACCENT_SOFT, False, points, 3)
-    for px, py in points:
-        pygame.draw.circle(screen, ACCENT_SOFT, (px, py), 3)
-
-    lbl_start = fonts["small"].render(f"Ciclo {first}", True, TEXT_MUTED)
-    lbl_end = fonts["small"].render(f"Ciclo {last}", True, TEXT_MUTED)
-    screen.blit(lbl_start, (plot.x, plot.bottom + 8))
-    screen.blit(lbl_end, (plot.right - lbl_end.get_width(), plot.bottom + 8))
+    draw_button(screen, fonts, graph_save_button_rect(), "Salva PNG + TXT", ACCENT_SOFT)
 
 
 def draw_board(
@@ -422,28 +505,27 @@ def draw_training_view(
     elapsed: float,
     turbo: bool,
     device_name: str,
-    curve: List[Tuple[int, float]],
+    series: TrainingSeries,
     show_graph: bool,
+    meta: RunMetadata,
 ) -> None:
     screen.blit(get_background(), (0, 0))
 
     board_rect = training_board_rect()
     draw_panel(screen, board_rect, fill=BOARD_BG, radius=16)
     draw_grid(screen, board_rect, env)
-    if show_graph:
-        draw_learning_graph(screen, fonts, board_rect, curve)
 
     panel = training_panel_rect()
     draw_panel(screen, panel, radius=18)
 
-    left = panel.x + 20
+    left = panel.x + 22
     eyebrow = fonts["eyebrow"].render("ADDESTRAMENTO", True, ACCENT)
     eyebrow_y = panel.y + 18
     screen.blit(eyebrow, (left, eyebrow_y))
 
     badge_txt = fonts["small"].render("TURBO" if turbo else "NORM", True, TEXT_MUTED)
     badge = pygame.Rect(
-        panel.right - 20 - badge_txt.get_width() - 18,
+        panel.right - 22 - badge_txt.get_width() - 18,
         panel.y + 14,
         badge_txt.get_width() + 18,
         24,
@@ -459,7 +541,7 @@ def draw_training_view(
         ("Score", str(score)),
         ("Time", format_time(elapsed)),
     ]
-    btn = learning_button_rect()
+    save_btn = training_save_button_rect()
     rendered = []
     for label, value in rows:
         lbl = fonts["label"].render(label.upper(), True, TEXT_MUTED)
@@ -475,24 +557,27 @@ def draw_training_view(
             (label, lbl, val, lbl.get_height() + 4 + val.get_height() + underline_extra)
         )
 
-    content_top = eyebrow_y + eyebrow.get_height() + 14
-    content_bottom = btn.y - 14
+    content_top = eyebrow_y + eyebrow.get_height() + 16
+    content_bottom = save_btn.y - 16
     total_h = sum(item[3] for item in rendered)
-    gap = max(4.0, (content_bottom - content_top - total_h) / max(1, len(rendered) - 1))
+    gap = max(8.0, (content_bottom - content_top - total_h) / max(1, len(rendered) - 1))
     y = float(content_top)
     for label, lbl, val, pair_h in rendered:
         lbl_y = int(y)
-        val_y = lbl_y + lbl.get_height() + 4
+        val_y = lbl_y + lbl.get_height() + 5
         screen.blit(lbl, (left, lbl_y))
         screen.blit(val, (left, val_y))
         if label == "Average":
             pygame.draw.rect(
                 screen,
                 AMBER,
-                (left, val_y + val.get_height() + 5, val.get_width() + 14, 3),
+                (left, val_y + val.get_height() + 6, val.get_width() + 14, 3),
                 border_radius=1,
             )
         y += pair_h + gap
+
+    draw_button(screen, fonts, save_btn, "Salva PNG + TXT", ACCENT_SOFT)
+    btn = learning_button_rect()
     btn_hover = btn.collidepoint(pygame.mouse.get_pos())
     btn_fill = lerp_color((36, 43, 62), (52, 62, 88), 1.0 if (btn_hover or show_graph) else 0.0)
     btn_border = ACCENT_SOFT if show_graph else lerp_color(CARD_BORDER, ACCENT, 1.0 if btn_hover else 0.0)
@@ -500,8 +585,15 @@ def draw_training_view(
     btn_txt = fonts["label"].render("Mostra apprendimento", True, TEXT_COLOR)
     screen.blit(btn_txt, btn_txt.get_rect(center=btn.center))
 
+    info = fonts["small"].render(
+        f"Seeds: {format_seeds(meta.seeds)} · {meta.reward_profile}", True, TEXT_MUTED
+    )
+    screen.blit(info, (left, panel.bottom - 44))
     hint = fonts["small"].render(f"{device_name} · T: Turbo · ESC: Menu", True, TEXT_MUTED)
     screen.blit(hint, (left, panel.bottom - 24))
+
+    if show_graph:
+        draw_learning_graph(screen, fonts, graph_overlay_rect(), series, meta)
     pygame.display.flip()
 
 
@@ -527,9 +619,9 @@ def draw_card_list(
     dt: float,
     start_y: int,
     gap: int,
-    card_h: int = 66,
+    card_h: int = 72,
+    card_w: int = 520,
 ) -> None:
-    card_w = 420
     for i, card in enumerate(cards):
         base = pygame.Rect((WIDTH - card_w) // 2, start_y + i * gap, card_w, card_h)
         target = 1.0 if base.collidepoint(mouse_pos) else 0.0
@@ -549,20 +641,31 @@ def draw_card_list(
         border = lerp_color(CARD_BORDER, card["accent"], min(1.0, h * 0.85 + p * 0.5))
         draw_panel(screen, rect, fill=fill, border=border, radius=16)
 
-        offset_y = (card_h - 66) // 2
-        bar = pygame.Rect(rect.x + 14, rect.centery - (rect.h - 28) // 2, 4, rect.h - 28)
+        bar = pygame.Rect(rect.x + 16, rect.y + 14, 4, rect.h - 28)
         pygame.draw.rect(screen, card["accent"], bar, border_radius=2)
 
-        title = fonts["card_title"].render(card["title"], True, TEXT_COLOR)
-        screen.blit(title, (rect.x + 32, rect.y + 11 + offset_y))
-        sub = fonts["card_sub"].render(card["subtitle"], True, TEXT_MUTED)
-        screen.blit(sub, (rect.x + 32, rect.y + 40 + offset_y))
+        title_rect = pygame.Rect(rect.x + 36, rect.y + 12, rect.w - 90, 28)
+        sub_rect = pygame.Rect(rect.x + 36, rect.y + 42, rect.w - 90, 22)
+        draw_text_clipped(screen, fonts["card_title"], card["title"], TEXT_COLOR, title_rect, valign="middle")
+        draw_text_clipped(screen, fonts["card_sub"], card["subtitle"], TEXT_MUTED, sub_rect, valign="middle")
 
         arrow = fonts["card_title"].render("›", True, lerp_color(TEXT_MUTED, card["accent"], h))
         screen.blit(
             arrow,
-            (rect.right - 32 - arrow.get_width() + round(4 * h), rect.centery - arrow.get_height() // 2 - 2),
+            (rect.right - 34 - arrow.get_width() + round(4 * h), rect.centery - arrow.get_height() // 2 - 2),
         )
+
+
+def screen_zones() -> Tuple[pygame.Rect, pygame.Rect, pygame.Rect]:
+    header = pygame.Rect(PAD, PAD, WIDTH - PAD * 2, HEADER_H)
+    footer = pygame.Rect(PAD, HEIGHT - PAD - FOOTER_H, WIDTH - PAD * 2, FOOTER_H)
+    content = pygame.Rect(
+        PAD,
+        header.bottom + CONTENT_GAP,
+        WIDTH - PAD * 2,
+        footer.top - CONTENT_GAP - (header.bottom + CONTENT_GAP),
+    )
+    return header, content, footer
 
 
 def draw_menu_shell(
@@ -571,18 +674,31 @@ def draw_menu_shell(
     eyebrow: str,
     title: str,
     status: str,
-) -> None:
+    subtitle: str = "",
+) -> Tuple[pygame.Rect, pygame.Rect, pygame.Rect]:
     screen.blit(get_background(), (0, 0))
-    eb = fonts["eyebrow"].render(eyebrow, True, ACCENT)
-    screen.blit(eb, eb.get_rect(center=(WIDTH // 2, 40)))
-    ttl = fonts["title"].render(title, True, TEXT_COLOR)
-    screen.blit(ttl, ttl.get_rect(center=(WIDTH // 2, 82)))
+    header, content, footer = screen_zones()
 
-    chip = fonts["small"].render(status, True, TEXT_MUTED)
-    chip_rect = pygame.Rect(WIDTH // 2 - chip.get_width() // 2 - 14, 116, chip.get_width() + 28, 26)
+    ey = fonts["eyebrow"].render(eyebrow, True, ACCENT)
+    screen.blit(ey, ey.get_rect(center=(header.centerx, header.y + 16)))
+    ttl = fonts["title"].render(title, True, TEXT_COLOR)
+    screen.blit(ttl, ttl.get_rect(center=(header.centerx, header.y + 58)))
+
+    next_y = header.y + 104
+    if subtitle:
+        sub = fonts["card_sub"].render(fit_text(fonts["card_sub"], subtitle, header.w - 80), True, TEXT_MUTED)
+        screen.blit(sub, sub.get_rect(center=(header.centerx, header.y + 100)))
+        next_y = header.y + 128
+
+    chip_font = fonts["small"]
+    chip_text = fit_text(chip_font, status, header.w - 120)
+    chip = chip_font.render(chip_text, True, TEXT_MUTED)
+    chip_rect = pygame.Rect(header.centerx - chip.get_width() // 2 - 16, next_y - 13, chip.get_width() + 32, 28)
+    chip_rect.clamp_ip(header.inflate(-20, -8))
     pygame.draw.rect(screen, (28, 34, 50), chip_rect, border_radius=13)
     pygame.draw.rect(screen, CARD_BORDER, chip_rect, width=1, border_radius=13)
-    screen.blit(chip, (chip_rect.x + 14, chip_rect.centery - chip.get_height() // 2))
+    screen.blit(chip, chip.get_rect(center=chip_rect.center))
+    return header, content, footer
 
 
 def handle_card_events(
@@ -619,14 +735,20 @@ def run_choose_ai(
     ]
     pending: Optional[str] = None
     wait = 0.0
-    back_hint = fonts["small"].render("ESC: Indietro", True, TEXT_MUTED)
 
     while True:
         dt = clock.tick(60) / 1000.0
         mouse_pos = pygame.mouse.get_pos()
-        draw_menu_shell(screen, fonts, "SCEGLI MODELLO", heading, f"Griglia {GRID_W}x{GRID_H}")
-        draw_card_list(screen, fonts, cards, mouse_pos, dt, 190, 100)
-        screen.blit(back_hint, back_hint.get_rect(center=(WIDTH // 2, HEIGHT - 36)))
+        header, content, footer = draw_menu_shell(
+            screen, fonts, "SCEGLI MODELLO", heading, f"Griglia {GRID_W}x{GRID_H}"
+        )
+        card_h = 82
+        gap = 108
+        total_h = card_h * len(cards) + (gap - card_h) * (len(cards) - 1)
+        start_y = content.y + max(18, (content.h - total_h) // 2)
+        draw_card_list(screen, fonts, cards, mouse_pos, dt, start_y, gap, card_h=card_h, card_w=560)
+        hint = fonts["small"].render("ESC: Indietro", True, TEXT_MUTED)
+        screen.blit(hint, hint.get_rect(center=footer.center))
         pygame.display.flip()
 
         for event in pygame.event.get():
@@ -662,6 +784,459 @@ def draw_checkbox(
     screen.blit(text, (rect.right + 10, rect.y + 2))
 
 
+def draw_button(
+    screen: pygame.Surface,
+    fonts: Dict[str, pygame.font.Font],
+    rect: pygame.Rect,
+    label: str,
+    accent: Tuple[int, int, int] = ACCENT,
+    active: bool = False,
+    enabled: bool = True,
+) -> None:
+    hover = enabled and rect.collidepoint(pygame.mouse.get_pos())
+    fill = lerp_color((36, 43, 62), (52, 62, 88), 1.0 if (hover or active) else 0.0)
+    border = accent if (active or hover) else CARD_BORDER
+    if not enabled:
+        fill = (28, 33, 48)
+        border = (44, 50, 66)
+    draw_panel(screen, rect, fill=fill, border=border, radius=10, shadow=False)
+    txt = fonts["label"].render(label, True, TEXT_COLOR if enabled else TEXT_MUTED)
+    screen.blit(txt, txt.get_rect(center=rect.center))
+
+
+def draw_field(
+    screen: pygame.Surface,
+    fonts: Dict[str, pygame.font.Font],
+    rect: pygame.Rect,
+    label: str,
+    value: str,
+    focused: bool = False,
+    invalid: bool = False,
+) -> None:
+    lbl = fonts["label"].render(fit_text(fonts["label"], label.upper(), rect.w), True, TEXT_MUTED)
+    screen.blit(lbl, (rect.x, rect.y - 18))
+    border = (226, 96, 110) if invalid else (ACCENT if focused else CARD_BORDER)
+    draw_panel(screen, rect, fill=(22, 27, 40), border=border, radius=8, shadow=False)
+    shown = value if value else "none"
+    color = TEXT_COLOR if value else TEXT_MUTED
+    max_text_w = rect.w - 20
+    txt = fonts["hud"].render(fit_text(fonts["hud"], shown, max_text_w), True, color)
+    screen.blit(txt, (rect.x + 10, rect.centery - txt.get_height() // 2))
+    if focused:
+        cursor_x = min(rect.right - 12, rect.x + 10 + txt.get_width() + 2)
+        pygame.draw.line(screen, ACCENT, (cursor_x, rect.y + 7), (cursor_x, rect.bottom - 7), 2)
+
+
+@dataclass
+class FormRects:
+    games: pygame.Rect
+    seeds_check: pygame.Rect
+    seeds: pygame.Rect
+    presets: Dict[str, pygame.Rect]
+
+
+def draw_form_controls(
+    screen: pygame.Surface,
+    fonts: Dict[str, pygame.font.Font],
+    state: AppState,
+    ai: str,
+    x: int,
+    y: int,
+    w: int,
+    show_games: bool,
+) -> FormRects:
+    if show_games:
+        games_rect = pygame.Rect(x, y + 20, w, 36)
+        draw_field(
+            screen,
+            fonts,
+            games_rect,
+            "N partite",
+            state.n_games_text,
+            state.focus == "games",
+            bool(state.error and "partite" in state.error.lower()),
+        )
+        check_rect = pygame.Rect(x, y + 78, 24, 24)
+        draw_checkbox(screen, fonts["small"], check_rect, "Seed fissi (riutilizzabili)", state.use_fixed_seeds)
+        seeds_rect = pygame.Rect(x, y + 124, w, 36)
+        preset_title_y = y + 182
+    else:
+        games_rect = pygame.Rect(x, y + 20, w, 36)
+        check_rect = pygame.Rect(x, y, 24, 24)
+        draw_checkbox(screen, fonts["small"], check_rect, "Seed fissi (riutilizzabili)", state.use_fixed_seeds)
+        seeds_rect = pygame.Rect(x, y + 46, w, 36)
+        preset_title_y = y + 104
+
+    draw_field(
+        screen,
+        fonts,
+        seeds_rect,
+        "Seed",
+        state.seeds_text,
+        state.focus == "seeds",
+        bool(state.error and "seed" in state.error.lower()),
+    )
+    title = fonts["label"].render("PROFILO RICOMPENSA", True, TEXT_MUTED)
+    screen.blit(title, (x, preset_title_y))
+
+    preset_rects: Dict[str, pygame.Rect] = {}
+    chip_w = (w - 20) // 3
+    chip_y = preset_title_y + 22
+    active_preset = state.active_preset(ai)
+    for idx, name in enumerate(PRESET_NAMES):
+        rect = pygame.Rect(x + idx * (chip_w + 10), chip_y, chip_w, 34)
+        preset_rects[name] = rect
+        draw_button(screen, fonts, rect, name, ACCENT_SOFT, active=name == active_preset)
+    return FormRects(games_rect, check_rect, seeds_rect, preset_rects)
+
+
+def handle_form_event(
+    event: pygame.event.Event,
+    state: AppState,
+    rects: FormRects,
+    show_games: bool,
+) -> Optional[str]:
+    if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+        if show_games and rects.games.collidepoint(event.pos):
+            state.focus = "games"
+            return "field"
+        if rects.seeds_check.collidepoint(event.pos):
+            state.use_fixed_seeds = not state.use_fixed_seeds
+            state.seeds_text = format_seeds(FIXED_SEEDS) if state.use_fixed_seeds else ""
+            state.error = ""
+            return "field"
+        if rects.seeds.collidepoint(event.pos):
+            state.focus = "seeds"
+            return "field"
+        for name, rect in rects.presets.items():
+            if rect.collidepoint(event.pos):
+                state.preset = name
+                state.preset_overridden = True
+                return "preset"
+    if event.type == pygame.KEYDOWN and state.focus:
+        if event.key == pygame.K_ESCAPE or event.key == pygame.K_RETURN:
+            state.focus = None
+            return "start" if event.key == pygame.K_RETURN else "unfocus"
+        if event.key == pygame.K_BACKSPACE:
+            if state.focus == "games":
+                state.n_games_text = state.n_games_text[:-1]
+            else:
+                state.seeds_text = state.seeds_text[:-1]
+            state.error = ""
+            return "field"
+        ch = event.unicode
+        if state.focus == "games" and ch.isdigit() and len(state.n_games_text) < 5:
+            state.n_games_text += ch
+            state.error = ""
+            return "field"
+        if state.focus == "seeds" and ch in "0123456789,; " and len(state.seeds_text) < 120:
+            state.seeds_text += ch
+            state.error = ""
+            return "field"
+    return None
+
+
+def run_setup(
+    screen: pygame.Surface,
+    clock: pygame.time.Clock,
+    fonts: Dict[str, pygame.font.Font],
+    state: AppState,
+    ai: str,
+) -> bool:
+    panel = pygame.Rect((WIDTH - 720) // 2, 0, 720, 430)
+    form_rects = FormRects(
+        pygame.Rect(0, 0, 0, 0),
+        pygame.Rect(panel.x + 36, 0, 24, 24),
+        pygame.Rect(panel.x + 36, 0, 648, 38),
+        {},
+    )
+
+    while True:
+        clock.tick(60)
+        _, content, _ = draw_menu_shell(
+            screen,
+            fonts,
+            "CONFIGURAZIONE ADDESTRAMENTO",
+            "Addestra un'IA",
+            f"{ai.upper()} · {format_seeds(state.seeds)} · {state.active_preset(ai)}",
+            "Imposta seed e ricompense prima di avviare la sessione.",
+        )
+        panel.height = min(430, content.h)
+        panel.y = content.y + max(0, (content.h - panel.h) // 2)
+        panel.x = content.centerx - panel.w // 2
+        draw_panel(screen, panel, radius=18)
+
+        form_rects = draw_form_controls(
+            screen, fonts, state, ai, panel.x + 36, panel.y + 40, panel.w - 72, False
+        )
+        start_btn = pygame.Rect(panel.x + 36, panel.bottom - 96, (panel.w - 96) // 2, 44)
+        back_btn = pygame.Rect(start_btn.right + 24, panel.bottom - 96, panel.w - 96 - start_btn.w, 44)
+        draw_button(screen, fonts, start_btn, "Avvia addestramento", ACCENT_SOFT)
+        draw_button(screen, fonts, back_btn, "Indietro", ACCENT)
+
+        msg_rect = pygame.Rect(panel.x + 36, panel.bottom - 36, panel.w - 72, 20)
+        draw_text_clipped(
+            screen,
+            fonts["small"],
+            state.error or state.status or "Seed e profilo valgono per AI 1 e AI 2",
+            (226, 96, 110) if state.error else TEXT_MUTED,
+            msg_rect,
+            valign="middle",
+        )
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE and not state.focus:
+                state.status = ""
+                return False
+            action = handle_form_event(event, state, form_rects, False)
+            if action == "start" and state.validate(include_games=False):
+                return True
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if start_btn.collidepoint(event.pos):
+                    state.focus = None
+                    if state.validate(include_games=False):
+                        return True
+                elif back_btn.collidepoint(event.pos):
+                    state.status = ""
+                    return False
+        pygame.display.flip()
+
+
+def benchmark_layout(content: pygame.Rect) -> Tuple[pygame.Rect, pygame.Rect, Dict[str, pygame.Rect]]:
+    left = pygame.Rect(content.x, content.y, 430, content.h)
+    right = pygame.Rect(left.right + PANEL_GAP, content.y, content.right - (left.right + PANEL_GAP), content.h)
+    lx = left.x + INNER_PAD
+    lw = left.w - INNER_PAD * 2
+    btn_w = (lw - 14) // 2
+    action_top = left.y + 318
+    buttons = {
+        "start": pygame.Rect(lx, action_top, btn_w, 40),
+        "stop": pygame.Rect(lx + btn_w + 14, action_top, btn_w, 40),
+        "reset": pygame.Rect(lx, action_top + 52, btn_w, 40),
+        "save": pygame.Rect(lx + btn_w + 14, action_top + 52, btn_w, 40),
+        "play": pygame.Rect(lx, left.bottom - INNER_PAD - 40, lw, 40),
+    }
+    return left, right, buttons
+
+
+def run_benchmark(
+    screen: pygame.Surface,
+    clock: pygame.time.Clock,
+    fonts: Dict[str, pygame.font.Font],
+    state: AppState,
+    ai: str,
+) -> None:
+    weights = WEIGHTS_AI1 if ai == "ai1" else WEIGHTS_AI2
+    if ai == "ai1":
+        agent = DQNAgent(state_dim=11, action_dim=3, memory_size=1024)
+        action_fn = lambda env: agent.select_action(env.get_state(), explore=False)
+    else:
+        agent = GridDQNAgent(
+            in_channels=4, grid_w=GRID_W, grid_h=GRID_H, action_dim=3, memory_size=1024
+        )
+        action_fn = lambda env: agent.select_action(env.get_grid_state(), explore=False)
+    loaded = agent.load(weights)
+    profile = state.active_preset(ai)
+    meta = RunMetadata(
+        ai=ai,
+        mode="benchmark",
+        reward_profile=profile,
+        seeds=list(state.seeds),
+        device=agent.device.type.upper(),
+        checkpoint=weights,
+        checkpoint_episodes=agent.episodes_done if loaded else None,
+        n_games=state.n_games,
+    )
+
+    def env_factory(seed: Optional[int]) -> SnakeEnv:
+        return SnakeEnv(
+            width=GRID_W, height=GRID_H, seed=seed, rewards=REWARD_PRESETS[meta.reward_profile]
+        )
+
+    session = BenchmarkSession(meta, env_factory, action_fn, state.n_games, state.seeds)
+    running = False
+    form_rects: FormRects = FormRects(
+        pygame.Rect(0, 0, 0, 0),
+        pygame.Rect(0, 0, 0, 0),
+        pygame.Rect(0, 0, 0, 0),
+        {},
+    )
+
+    while True:
+        clock.tick(60) / 1000.0
+        _, content, _ = draw_menu_shell(
+            screen,
+            fonts,
+            "BENCHMARK · DQN vs EURISTICO",
+            f"Gioca con {meta.model}",
+            f"Checkpoint: {'OK' if loaded else 'assente'} · {meta.device}",
+            "Confronto controllato su stessi seed e stessa griglia.",
+        )
+        left, right, buttons = benchmark_layout(content)
+        lx = left.x + INNER_PAD
+        lw = left.w - INNER_PAD * 2
+
+        if running:
+            budget_end = time.perf_counter() + 0.02
+            while session.completed < session.n_games and time.perf_counter() < budget_end:
+                session.step_episode()
+            if session.done:
+                running = False
+                state.status = f"Completate {session.completed} partite"
+
+        metrics = session.metrics()
+        draw_panel(screen, left, radius=18)
+        draw_panel(screen, right, radius=18)
+
+        eyebrow = fonts["eyebrow"].render("CONTROLLI", True, ACCENT)
+        screen.blit(eyebrow, (lx, left.y + 20))
+        form_rects = draw_form_controls(
+            screen, fonts, state, ai, lx, left.y + 54, lw, True
+        )
+        draw_button(screen, fonts, buttons["start"], "Avvia", ACCENT_SOFT, active=running)
+        draw_button(screen, fonts, buttons["stop"], "Stop", AMBER)
+        draw_button(screen, fonts, buttons["reset"], "Reset", ACCENT)
+        draw_button(screen, fonts, buttons["save"], "Salva PNG+TXT+CSV", ACCENT_SOFT)
+
+        msg_rect = pygame.Rect(lx, buttons["reset"].bottom + 12, lw, 22)
+        draw_text_clipped(
+            screen,
+            fonts["small"],
+            state.error or state.status or "Avvia per confrontare DQN ed euristico sugli stessi seed",
+            (226, 96, 110) if state.error else TEXT_MUTED,
+            msg_rect,
+            valign="middle",
+        )
+        draw_button(screen, fonts, buttons["play"], "Gioca con IA (interattivo)", ACCENT)
+
+        rx = right.x + INNER_PAD
+        rw = right.w - INNER_PAD * 2
+        res_title = fonts["eyebrow"].render(f"RISULTATI · {meta.model}", True, ACCENT_SOFT)
+        screen.blit(res_title, (rx, right.y + 20))
+        progress = fonts["label"].render(
+            f"Partite: {session.completed} / {session.n_games}", True, TEXT_COLOR
+        )
+        screen.blit(progress, (rx, right.y + 52))
+        bar = pygame.Rect(rx, right.y + 78, rw, 12)
+        pygame.draw.rect(screen, (36, 43, 62), bar, border_radius=6)
+        if session.n_games:
+            fill_w = int(bar.w * min(1.0, session.completed / session.n_games))
+            pygame.draw.rect(screen, ACCENT_SOFT, (rx, right.y + 78, fill_w, 12), border_radius=6)
+
+        dqn_avg = metrics.dqn_avg_score or 0.0
+        heur_avg = metrics.heuristic_avg_score or 0.0
+        delta = metrics.delta_avg_score
+        rows = [
+            (
+                "DQN",
+                f"Media {dqn_avg:.2f}",
+                f"Best {metrics.dqn_best_score if metrics.dqn_best_score is not None else 'N/D'}",
+                f"Sopravv. {metrics.dqn_avg_steps or 0.0:.1f}",
+                ACCENT,
+            ),
+            (
+                "Euristico",
+                f"Media {heur_avg:.2f}",
+                f"Best {metrics.heuristic_best_score if metrics.heuristic_best_score is not None else 'N/D'}",
+                f"Sopravv. {metrics.heuristic_avg_steps or 0.0:.1f}",
+                (92, 204, 222),
+            ),
+            (
+                "Riepilogo",
+                f"Delta {delta:+.2f}" if delta is not None else "Delta N/D",
+                f"V / P / S  {metrics.wins} / {metrics.ties} / {metrics.losses}",
+                f"Partite {metrics.games}",
+                ACCENT_SOFT,
+            ),
+        ]
+        card_y = right.y + 108
+        card_h = 92
+        for label, a, b, c, color in rows:
+            card = pygame.Rect(rx, card_y, rw, card_h)
+            draw_panel(screen, card, fill=(24, 30, 44), border=(52, 60, 84), radius=12, shadow=False)
+            draw_text_clipped(screen, fonts["metric_label"], label.upper(), color, pygame.Rect(card.x + 14, card.y + 10, card.w - 28, 18), valign="top")
+            col_w = (card.w - 28) // 3
+            for i, value in enumerate((a, b, c)):
+                cell = pygame.Rect(card.x + 14 + i * col_w, card.y + 36, col_w - 8, 40)
+                draw_text_clipped(screen, fonts["metric"], value, TEXT_COLOR, cell, valign="middle")
+            card_y += card_h + 14
+
+        info_lines = [
+            f"Checkpoint: {meta.checkpoint or 'N/D'}",
+            f"Episodi training: {meta.checkpoint_episodes if meta.checkpoint_episodes is not None else 'N/D'}",
+            f"Seeds: {format_seeds(meta.seeds)} · Profilo: {meta.reward_profile}",
+        ]
+        info_y = card_y + 6
+        for line in info_lines:
+            line_rect = pygame.Rect(rx, info_y, rw, 22)
+            draw_text_clipped(screen, fonts["small"], line, TEXT_MUTED, line_rect, valign="middle")
+            info_y += 24
+        pygame.display.flip()
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE and not state.focus:
+                state.status = ""
+                return
+            form_action = handle_form_event(event, state, form_rects, True)
+            if form_action == "back":
+                state.status = ""
+                return
+            if form_action == "preset" or (
+                event.type == pygame.MOUSEBUTTONDOWN
+                and event.button == 1
+                and form_rects.seeds_check.collidepoint(event.pos)
+            ):
+                running = False
+                state.status = "Configurazione aggiornata · premi Avvia"
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if buttons["start"].collidepoint(event.pos):
+                    state.focus = None
+                    if state.validate(include_games=True):
+                        profile = state.active_preset(ai)
+                        meta = RunMetadata(
+                            ai=ai,
+                            mode="benchmark",
+                            reward_profile=profile,
+                            seeds=list(state.seeds),
+                            device=agent.device.type.upper(),
+                            checkpoint=weights,
+                            checkpoint_episodes=agent.episodes_done if loaded else None,
+                            n_games=state.n_games,
+                        )
+                        session = BenchmarkSession(
+                            meta, env_factory, action_fn, state.n_games, state.seeds
+                        )
+                        running = True
+                        state.status = ""
+                elif buttons["stop"].collidepoint(event.pos):
+                    running = False
+                    state.status = "Esecuzione fermata"
+                elif buttons["reset"].collidepoint(event.pos):
+                    running = False
+                    meta.completed = 0
+                    session = BenchmarkSession(
+                        meta, env_factory, action_fn, state.n_games, state.seeds
+                    )
+                    state.status = "Risultati azzerati"
+                elif buttons["save"].collidepoint(event.pos):
+                    meta.completed = session.completed
+                    png, txt, csv_file = save_benchmark_report(
+                        meta, session.rows, metrics.report_lines(meta)
+                    )
+                    state.status = f"Salvati: {png.name}, {txt.name}, {csv_file.name}"
+                elif buttons["play"].collidepoint(event.pos):
+                    state.status = ""
+                    (run_ai1_play if ai == "ai1" else run_ai2_play)(
+                        screen, clock, fonts, state
+                    )
+
+
 def run_menu(
     screen: pygame.Surface,
     clock: pygame.time.Clock,
@@ -685,30 +1260,25 @@ def run_menu(
     pending: Optional[str] = None
     wait = 0.0
     status = f"Device: {device_name}   ·   AI1: {'OK' if has_ai1 else 'NO'}   ·   AI2: {'OK' if has_ai2 else 'NO'}"
-    footer = fonts["small"].render("1-5: scorciatoie", True, TEXT_MUTED)
-
-    use_fixed_seeds = True
-    seed_box = pygame.Rect(40, HEIGHT - 62, 24, 24)
-
 
     while True:
         dt = clock.tick(60) / 1000.0
         mouse_pos = pygame.mouse.get_pos()
-        draw_menu_shell(screen, fonts, "DEEP Q-NETWORK", "SNAKE DQN", status)
-        draw_card_list(screen, fonts, cards, mouse_pos, dt, 161, 68, card_h=58)
-        draw_checkbox(screen, fonts["small"], seed_box, "Seed fissi (42, 101, ...)", use_fixed_seeds)
+        _, content, footer = draw_menu_shell(screen, fonts, "DEEP Q-NETWORK", "SNAKE DQN", status)
+        card_h = 74
+        gap = 88
+        total_h = card_h * len(cards) + (gap - card_h) * (len(cards) - 1)
+        start_y = content.y + max(8, (content.h - total_h) // 2)
+        draw_card_list(screen, fonts, cards, mouse_pos, dt, start_y, gap, card_h=card_h, card_w=560)
 
-        screen.blit(footer, footer.get_rect(center=(WIDTH // 2, HEIGHT - 22)))
+        hint = fonts["small"].render("1-5: scorciatoie", True, TEXT_MUTED)
+        screen.blit(hint, hint.get_rect(center=footer.center))
         pygame.display.flip()
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 pygame.quit()
                 sys.exit()
-            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                if seed_box.collidepoint(event.pos):
-                    use_fixed_seeds = not use_fixed_seeds
-                    continue
 
             action = handle_card_events(
                 event,
@@ -731,32 +1301,28 @@ def run_menu(
                 return pending
 
 
-def make_env_ai1() -> SnakeEnv:
-    """Ricompense originali invariate per AI 1."""
+def make_env(ai: str, profile: str, seed: Optional[int] = None) -> SnakeEnv:
     return SnakeEnv(
         width=GRID_W,
         height=GRID_H,
-        rewards=RewardConfig(
-            game_over=-10.0,
-            step=-0.05,
-            food=10.0,
-            distance_shaping=0.0,
-        ),
+        seed=seed,
+        rewards=REWARD_PRESETS[profile],
     )
+
+
+def make_env_ai1() -> SnakeEnv:
+    return make_env("ai1", DEFAULT_PROFILE["ai1"])
 
 
 def make_env_ai2() -> SnakeEnv:
-    """Reward shaping leggero sulla distanza dal cibo per AI 2."""
-    return SnakeEnv(
-        width=GRID_W,
-        height=GRID_H,
-        rewards=RewardConfig(
-            game_over=-10.0,
-            step=-0.02,
-            food=15.0,
-            distance_shaping=0.25,
-        ),
-    )
+    return make_env("ai2", DEFAULT_PROFILE["ai2"])
+
+
+def apply_episode_seed(env: SnakeEnv, episode_index: int, seeds: List[int]) -> None:
+    if not seeds:
+        return
+    seed = episode_seed(episode_index, seeds)
+    env.rng = random.Random(seed)
 
 
 def run_manual(
@@ -816,9 +1382,12 @@ def run_heuristic_play(
 
 
 def run_ai1_play(
-    screen: pygame.Surface, clock: pygame.time.Clock, fonts: Dict[str, pygame.font.Font]
+    screen: pygame.Surface,
+    clock: pygame.time.Clock,
+    fonts: Dict[str, pygame.font.Font],
+    app_state: AppState,
 ) -> None:
-    env = make_env_ai1()
+    env = make_env("ai1", app_state.active_preset("ai1"))
     agent = DQNAgent(state_dim=11, action_dim=3)
     loaded = agent.load(WEIGHTS_AI1)
     agent.policy_net.eval()
@@ -832,8 +1401,8 @@ def run_ai1_play(
             if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                 return
 
-        state = env.get_state()
-        action = agent.select_action(state, explore=False)
+        features = env.get_state()
+        action = agent.select_action(features, explore=False)
         res = env.step(action)
         draw_board(screen, fonts, env, label)
         if res.done:
@@ -843,11 +1412,30 @@ def run_ai1_play(
 
 
 def run_train_ai1(
-    screen: pygame.Surface, clock: pygame.time.Clock, fonts: Dict[str, pygame.font.Font]
+    screen: pygame.Surface,
+    clock: pygame.time.Clock,
+    fonts: Dict[str, pygame.font.Font],
+    app_state: AppState,
 ) -> None:
-    env = make_env_ai1()
+    if not run_setup(screen, clock, fonts, app_state, "ai1"):
+        return
+    profile = app_state.active_preset("ai1")
+    env = make_env("ai1", profile)
     agent = DQNAgent(state_dim=11, action_dim=3, batch_size=256)
-    agent.load(WEIGHTS_AI1)
+    loaded = agent.load(WEIGHTS_AI1)
+
+    meta = RunMetadata(
+        ai="ai1",
+        mode="training",
+        reward_profile=profile,
+        seeds=list(app_state.seeds),
+        device=agent.device.type.upper(),
+        checkpoint=WEIGHTS_AI1,
+        checkpoint_episodes=agent.episodes_done if loaded else None,
+    )
+    if meta.seeds:
+        set_seed(meta.seeds[0])
+    apply_episode_seed(env, agent.episodes_done, meta.seeds)
 
     best_score = 0
     turbo = True
@@ -855,11 +1443,25 @@ def run_train_ai1(
     recent_scores: List[int] = []
     block_scores: List[int] = []
     curve: List[Tuple[int, float]] = []
+    series = TrainingSeries()
     show_graph = False
     start_time = time.perf_counter()
     last_draw = 0.0
 
-    _, log_file = open_training_log("AI1")
+    def save_snapshot() -> None:
+        average = sum(recent_scores) / len(recent_scores) if recent_scores else 0.0
+        png, txt = save_training_report(
+            meta,
+            curve,
+            [
+                f"Best: {best_score} · Media ultimi 20: {average:.2f}",
+                f"Episodi registrati: {len(series.scores)} · Medie: {len(series.averages)}",
+            ],
+            training=series,
+        )
+        app_state.status = f"Salvati: {png.name}, {txt.name}"
+
+    _, log_file = open_training_log("AI1", meta)
     with log_file:
         while True:
             for event in pygame.event.get():
@@ -868,26 +1470,35 @@ def run_train_ai1(
                     pygame.quit()
                     sys.exit()
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    if learning_button_rect().collidepoint(event.pos):
+                    if graph_save_button_rect().collidepoint(event.pos) and show_graph:
+                        save_snapshot()
+                    elif training_save_button_rect().collidepoint(event.pos):
+                        save_snapshot()
+                    elif learning_button_rect().collidepoint(event.pos):
                         show_graph = not show_graph
-                    elif show_graph and training_board_rect().collidepoint(event.pos):
+                    elif show_graph and not graph_overlay_rect().collidepoint(event.pos):
                         show_graph = False
                 if event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_ESCAPE:
-                        agent.save(WEIGHTS_AI1)
-                        return
+                        if show_graph:
+                            show_graph = False
+                        else:
+                            agent.save(WEIGHTS_AI1)
+                            return
                     if event.key == pygame.K_t:
                         turbo = not turbo
                     if event.key == pygame.K_g:
                         show_graph = not show_graph
+                    if event.key == pygame.K_s:
+                        save_snapshot()
 
             steps_per_frame = 200 if turbo else 20
             for _ in range(steps_per_frame):
                 step_counter += 1
-                state = env.get_state()
-                action = agent.select_action(state, explore=True)
+                features = env.get_state()
+                action = agent.select_action(features, explore=True)
                 res = env.step(action)
-                agent.remember(state, action, res.reward, res.state, res.done)
+                agent.remember(features, action, res.reward, res.state, res.done)
 
                 if step_counter % 4 == 0:
                     agent.train_step()
@@ -899,6 +1510,7 @@ def run_train_ai1(
                         recent_scores.pop(0)
                     block_scores.append(res.score)
                     agent.end_episode()
+                    series.add_episode(agent.episodes_done, res.score, best_score)
                     if agent.episodes_done % 50 == 0:
                         agent.save(WEIGHTS_AI1)
                     if agent.episodes_done % LOG_EVERY_CYCLES == 0 and block_scores:
@@ -909,7 +1521,9 @@ def run_train_ai1(
                             f"best={max(block_scores)} min={min(block_scores)}\n"
                         )
                         curve.append((agent.episodes_done, block_avg))
+                        series.add_average(agent.episodes_done, block_avg)
                         block_scores.clear()
+                    apply_episode_seed(env, agent.episodes_done, meta.seeds)
                     env.reset()
 
             now = time.perf_counter()
@@ -927,8 +1541,9 @@ def run_train_ai1(
                     elapsed=now - start_time,
                     turbo=turbo,
                     device_name=agent.device.type.upper(),
-                    curve=curve,
+                    series=series,
                     show_graph=show_graph,
+                    meta=meta,
                 )
                 last_draw = now
             if not turbo:
@@ -936,11 +1551,14 @@ def run_train_ai1(
 
 
 def run_ai2_play(
-    screen: pygame.Surface, clock: pygame.time.Clock, fonts: Dict[str, pygame.font.Font]
+    screen: pygame.Surface,
+    clock: pygame.time.Clock,
+    fonts: Dict[str, pygame.font.Font],
+    app_state: AppState,
 ) -> None:
-    env = make_env_ai2()
+    env = make_env("ai2", app_state.active_preset("ai2"))
     agent = GridDQNAgent(
-        in_channels=4, grid_w=GRID_W, grid_h=GRID_H, action_dim=3
+        in_channels=4, grid_w=GRID_W, grid_h=GRID_H, action_dim=3, memory_size=1024
     )
     loaded = agent.load(WEIGHTS_AI2)
     agent.policy_net.eval()
@@ -965,9 +1583,15 @@ def run_ai2_play(
 
 
 def run_train_ai2(
-    screen: pygame.Surface, clock: pygame.time.Clock, fonts: Dict[str, pygame.font.Font]
+    screen: pygame.Surface,
+    clock: pygame.time.Clock,
+    fonts: Dict[str, pygame.font.Font],
+    app_state: AppState,
 ) -> None:
-    env = make_env_ai2()
+    if not run_setup(screen, clock, fonts, app_state, "ai2"):
+        return
+    profile = app_state.active_preset("ai2")
+    env = make_env("ai2", profile)
     agent = GridDQNAgent(
         in_channels=4,
         grid_w=GRID_W,
@@ -975,20 +1599,47 @@ def run_train_ai2(
         action_dim=3,
         batch_size=128,
     )
-    agent.load(WEIGHTS_AI2)
+    loaded = agent.load(WEIGHTS_AI2)
+
+    meta = RunMetadata(
+        ai="ai2",
+        mode="training",
+        reward_profile=profile,
+        seeds=list(app_state.seeds),
+        device=agent.device.type.upper(),
+        checkpoint=WEIGHTS_AI2,
+        checkpoint_episodes=agent.episodes_done if loaded else None,
+    )
+    if meta.seeds:
+        set_seed(meta.seeds[0])
+    apply_episode_seed(env, agent.episodes_done, meta.seeds)
+    grid = env.get_grid_state()
 
     best_score = 0
     turbo = True
     step_counter = 0
-    grid = env.get_grid_state()
     recent_scores: List[int] = []
     block_scores: List[int] = []
     curve: List[Tuple[int, float]] = []
+    series = TrainingSeries()
     show_graph = False
     start_time = time.perf_counter()
     last_draw = 0.0
 
-    _, log_file = open_training_log("AI2")
+    def save_snapshot() -> None:
+        average = sum(recent_scores) / len(recent_scores) if recent_scores else 0.0
+        png, txt = save_training_report(
+            meta,
+            curve,
+            [
+                f"Best: {best_score} · Media ultimi 20: {average:.2f}",
+                f"Episodi registrati: {len(series.scores)} · Medie: {len(series.averages)}",
+            ],
+            training=series,
+        )
+        app_state.status = f"Salvati: {png.name}, {txt.name}"
+
+    _, log_file = open_training_log("AI2", meta)
     with log_file:
         while True:
             for event in pygame.event.get():
@@ -997,18 +1648,27 @@ def run_train_ai2(
                     pygame.quit()
                     sys.exit()
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    if learning_button_rect().collidepoint(event.pos):
+                    if graph_save_button_rect().collidepoint(event.pos) and show_graph:
+                        save_snapshot()
+                    elif training_save_button_rect().collidepoint(event.pos):
+                        save_snapshot()
+                    elif learning_button_rect().collidepoint(event.pos):
                         show_graph = not show_graph
-                    elif show_graph and training_board_rect().collidepoint(event.pos):
+                    elif show_graph and not graph_overlay_rect().collidepoint(event.pos):
                         show_graph = False
                 if event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_ESCAPE:
-                        agent.save(WEIGHTS_AI2)
-                        return
+                        if show_graph:
+                            show_graph = False
+                        else:
+                            agent.save(WEIGHTS_AI2)
+                            return
                     if event.key == pygame.K_t:
                         turbo = not turbo
                     if event.key == pygame.K_g:
                         show_graph = not show_graph
+                    if event.key == pygame.K_s:
+                        save_snapshot()
 
             steps_per_frame = 80 if turbo else 8
             for _ in range(steps_per_frame):
@@ -1027,6 +1687,7 @@ def run_train_ai2(
                         recent_scores.pop(0)
                     block_scores.append(res.score)
                     agent.end_episode()
+                    series.add_episode(agent.episodes_done, res.score, best_score)
                     if agent.episodes_done % 50 == 0:
                         agent.save(WEIGHTS_AI2)
                     if agent.episodes_done % LOG_EVERY_CYCLES == 0 and block_scores:
@@ -1037,7 +1698,9 @@ def run_train_ai2(
                             f"best={max(block_scores)} min={min(block_scores)}\n"
                         )
                         curve.append((agent.episodes_done, block_avg))
+                        series.add_average(agent.episodes_done, block_avg)
                         block_scores.clear()
+                    apply_episode_seed(env, agent.episodes_done, meta.seeds)
                     env.reset()
                     grid = env.get_grid_state()
                 else:
@@ -1058,8 +1721,9 @@ def run_train_ai2(
                     elapsed=now - start_time,
                     turbo=turbo,
                     device_name=agent.device.type.upper(),
-                    curve=curve,
+                    series=series,
                     show_graph=show_graph,
+                    meta=meta,
                 )
                 last_draw = now
             if not turbo:
@@ -1074,6 +1738,7 @@ def main() -> None:
 
     device_name = get_device().type.upper()
     fonts = make_fonts()
+    app_state = AppState()
 
     while True:
         has_ai1 = Path(WEIGHTS_AI1).exists()
@@ -1101,9 +1766,9 @@ def main() -> None:
         if ai is None:
             continue
         if choice == "train":
-            (run_train_ai1 if ai == "ai1" else run_train_ai2)(screen, clock, fonts)
+            (run_train_ai1 if ai == "ai1" else run_train_ai2)(screen, clock, fonts, app_state)
         else:
-            (run_ai1_play if ai == "ai1" else run_ai2_play)(screen, clock, fonts)
+            run_benchmark(screen, clock, fonts, app_state, ai)
 
 
 if __name__ == "__main__":
